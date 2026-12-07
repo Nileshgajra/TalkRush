@@ -262,11 +262,15 @@ async function deleteStoredMedia(message) {
   } catch (error) {
     // A missing object is already in the desired state; Supabase's remove API
     // reports successful deletion for absent paths. Other errors are retried.
-    console.error('Media cleanup deletion failed:', message.mediaPath, error?.message || error);
+    console.error('Media cleanup deletion failed:', {
+      errorCode: getSafeMediaErrorCode(error),
+    });
     await Message.updateOne(
       { _id: message._id, mediaDeleted: { $ne: true } },
       { $unset: { mediaDeleting: 1 } }
-    ).catch((updateError) => console.error('Media cleanup status reset failed:', updateError));
+    ).catch((updateError) => console.error('Media cleanup status reset failed:', {
+      errorCode: getSafeMediaErrorCode(updateError),
+    }));
     return false;
   }
 }
@@ -364,7 +368,9 @@ async function cleanupExpiredPendingUploads() {
 
       const storage = getSupabaseStorage();
       if (!storage) {
-        console.error('Pending upload cleanup failed: Supabase storage is not configured.', pending.mediaPath);
+        console.error('Pending upload cleanup failed:', {
+          reason: 'storage_unconfigured',
+        });
         continue;
       }
 
@@ -373,7 +379,9 @@ async function cleanupExpiredPendingUploads() {
       await PendingMediaUpload.deleteOne({ _id: pending._id, finalized: { $ne: true } });
     } catch (error) {
       // Keep failed records so the next periodic cleanup can retry them.
-      console.error('Pending upload cleanup failed:', pending.mediaPath, error?.message || error);
+      console.error('Pending upload cleanup failed:', {
+        errorCode: getSafeMediaErrorCode(error),
+      });
     }
   }
 }
@@ -565,7 +573,7 @@ async function getMediaDownloadUrl(mediaPath) {
   } catch (error) {
     console.error(
       'Media download URL error:',
-      error?.code || 'unknown error'
+      getSafeMediaErrorCode(error)
     );
 
     return '';
@@ -606,49 +614,46 @@ async function toMessageData(message) {
   };
 }
 
-function sanitizeMediaDiagnosticValue(value) {
-  return String(value || '')
-    .replace(/https?:\/\/[^\s"'<>]+/gi, '[redacted-url]')
-    .replace(/([?&](?:token|apikey|api_key|authorization)=)[^&\s]*/gi, '$1[redacted]');
+function getSafeMediaTraceId(value) {
+  const traceId = String(value || '');
+  return /^fm-[a-z0-9-]{1,40}$/.test(traceId) ? traceId : 'no-trace';
 }
 
-function getMediaDiagnosticObjectPath(mediaPath) {
-  const path = String(mediaPath || '');
-  const generatedMediaPath =
-    /^chat-media\/[^/]+\/\d+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(?:jpg|png|webp|mp4|mov|webm)$/i;
-
-  return generatedMediaPath.test(path)
-    ? path
-    : path
-      ? '[invalid-or-untrusted-object-path]'
-      : '';
+function getSafeMediaErrorCode(error) {
+  const code = String(error?.code || 'unknown');
+  return /^[A-Za-z0-9_.-]{1,40}$/.test(code) ? code : 'unknown';
 }
 
-function logMediaVerificationFailure(operation, mediaPath, error, fallbackMessage, sizeDetails = {}) {
-  console.error('Media upload verification failed:', {
+function getSafeMediaHttpStatus(error) {
+  const status = Number(error?.status ?? error?.statusCode);
+  return Number.isInteger(status) && status >= 100 && status <= 599
+    ? status
+    : null;
+}
+
+function logMediaVerificationFailure(operation, traceId, error, fallbackReason, sizeDetails = {}) {
+  console.error('Friend media: storage verification failed', {
     operation,
-    errorName: error?.name || (error ? 'Error' : 'VerificationFailed'),
-    errorMessage: sanitizeMediaDiagnosticValue(
-      error?.message || error || fallbackMessage || 'Verification failed without an exception.'
-    ),
-    supabaseStatus: error?.status ?? error?.statusCode ?? null,
-    supabaseCode: error?.code ?? null,
-    objectPath: getMediaDiagnosticObjectPath(mediaPath),
+    traceId: getSafeMediaTraceId(traceId),
+    reason: fallbackReason || (error ? 'storage_error' : 'verification_failed'),
+    errorCode: error ? getSafeMediaErrorCode(error) : 'none',
+    supabaseStatus: getSafeMediaHttpStatus(error),
+    supabaseCode: error ? getSafeMediaErrorCode(error) : null,
     expectedSizeBytes: sizeDetails.expectedSizeBytes ?? null,
     actualSizeBytes: sizeDetails.actualSizeBytes ?? null,
   });
 }
 
-async function consumePendingMediaUpload(socket, mediaPath) {
+async function consumePendingMediaUpload(socket, mediaPath, traceId = '') {
   const pending =
     socket.pendingMediaUploads?.get(mediaPath);
 
   if (!pending) {
     logMediaVerificationFailure(
       'lookupPendingUpload',
-      mediaPath,
+      traceId,
       null,
-      'No pending upload was registered for this object path.'
+      'pending_upload_missing'
     );
     return null;
   }
@@ -657,9 +662,9 @@ async function consumePendingMediaUpload(socket, mediaPath) {
     socket.pendingMediaUploads.delete(mediaPath);
     logMediaVerificationFailure(
       'checkPendingUploadExpiry',
-      mediaPath,
+      traceId,
       null,
-      'The pending upload has expired.'
+      'pending_upload_expired'
     );
     return null;
   }
@@ -670,8 +675,9 @@ async function consumePendingMediaUpload(socket, mediaPath) {
   } catch (error) {
     logMediaVerificationFailure(
       'getSupabaseStorage',
-      mediaPath,
-      error
+      traceId,
+      error,
+      'storage_client_error'
     );
     throw error;
   }
@@ -679,9 +685,9 @@ async function consumePendingMediaUpload(socket, mediaPath) {
   if (!storage) {
     logMediaVerificationFailure(
       'getSupabaseStorage',
-      mediaPath,
+      traceId,
       null,
-      'Supabase storage client is not configured.'
+      'storage_unconfigured'
     );
     return null;
   }
@@ -725,9 +731,9 @@ async function consumePendingMediaUpload(socket, mediaPath) {
     if (!storedPending || pendingMismatch.length > 0) {
       logMediaVerificationFailure(
         'claimAndComparePendingUpload',
-        mediaPath,
+        traceId,
         null,
-        `Pending upload record is unavailable or does not match (${pendingMismatch.join(', ')}).`
+        !storedPending ? 'pending_record_unavailable' : 'pending_record_mismatch'
       );
       if (storedPending) {
         operation = 'releasePendingUploadClaim';
@@ -758,11 +764,9 @@ async function consumePendingMediaUpload(socket, mediaPath) {
     if (error || !metadata || metadataMismatch.length > 0) {
       logMediaVerificationFailure(
         'storage.bucket.info',
-        mediaPath,
+        traceId,
         error,
-        error
-          ? undefined
-          : `Uploaded object metadata is unavailable or does not match (${metadataMismatch.join(', ')}).`,
+        error ? 'storage_metadata_error' : 'storage_metadata_mismatch',
         {
           expectedSizeBytes: Number.isFinite(expectedSizeBytes) ? expectedSizeBytes : null,
           actualSizeBytes: Number.isFinite(actualSizeBytes) ? actualSizeBytes : null,
@@ -777,13 +781,21 @@ async function consumePendingMediaUpload(socket, mediaPath) {
     }
 
     socket.pendingMediaUploads.delete(mediaPath);
+    if (pending.chatType === 'friend') {
+      console.log('Friend media: storage object verified', {
+        traceId: getSafeMediaTraceId(traceId || pending.mediaTraceId),
+        sizeBytes: Number(pending.size),
+        contentType: pending.contentType,
+      });
+    }
     return pending;
 
   } catch (error) {
     logMediaVerificationFailure(
       operation,
-      mediaPath,
-      error
+      traceId,
+      error,
+      'verification_error'
     );
 
     await PendingMediaUpload.updateOne(
@@ -792,8 +804,9 @@ async function consumePendingMediaUpload(socket, mediaPath) {
     ).catch((releaseError) => {
       logMediaVerificationFailure(
         'releasePendingUploadClaim',
-        mediaPath,
-        releaseError
+        traceId,
+        releaseError,
+        'pending_claim_release_error'
       );
     });
 
@@ -1509,17 +1522,31 @@ io.on(
         chatType,
         receiverId,
         media,
+        mediaTraceId,
       }, callback) => {
         const respond =
           typeof callback === 'function'
             ? callback
             : () => {};
 
+        const traceId = chatType === 'friend'
+          ? getSafeMediaTraceId(mediaTraceId)
+          : '';
+        let stage = 'authorization';
+
         try {
           if (!socket.userId || !receiverId) {
+            if (chatType === 'friend') {
+              console.log('Friend media: upload authorization rejected', {
+                traceId,
+                reason: 'missing_identity',
+              });
+            }
             respond({
               success: false,
               message: 'This chat is no longer available.',
+              ...(traceId ? { mediaTraceId: traceId } : {}),
+              ...(traceId ? { reason: 'missing_identity' } : {}),
             });
             return;
           }
@@ -1528,9 +1555,17 @@ io.on(
             getMediaValidationError(media);
 
           if (validationError) {
+            if (chatType === 'friend') {
+              console.log('Friend media: upload authorization rejected', {
+                traceId,
+                reason: 'invalid_media',
+              });
+            }
             respond({
               success: false,
               message: validationError,
+              ...(traceId ? { mediaTraceId: traceId } : {}),
+              ...(traceId ? { reason: 'invalid_media' } : {}),
             });
             return;
           }
@@ -1550,10 +1585,16 @@ io.on(
               );
 
             if (!friends || blocked) {
+              console.log('Friend media: upload authorization rejected', {
+                traceId,
+                reason: 'friendship_or_block_check_failed',
+              });
               respond({
                 success: false,
                 message:
                   'You can only share media with current friends.',
+                mediaTraceId: traceId,
+                reason: 'friendship_or_block_check_failed',
               });
               return;
             }
@@ -1573,9 +1614,17 @@ io.on(
               return;
             }
           } else {
+            if (chatType === 'friend') {
+              console.log('Friend media: upload authorization rejected', {
+                traceId,
+                reason: 'invalid_chat_type',
+              });
+            }
             respond({
               success: false,
               message: 'Invalid chat type.',
+              ...(traceId ? { mediaTraceId: traceId } : {}),
+              ...(traceId ? { reason: 'invalid_chat_type' } : {}),
             });
             return;
           }
@@ -1584,13 +1633,22 @@ io.on(
             ? pairSessionIds[socket.id]
             : '';
 
+          stage = 'storage_client';
           const storage = getSupabaseStorage();
 
           if (!storage) {
+            if (chatType === 'friend') {
+              console.log('Friend media: upload authorization rejected', {
+                traceId,
+                reason: 'storage_unconfigured',
+              });
+            }
             respond({
               success: false,
               message:
                 'Media storage is not configured on the server.',
+              ...(traceId ? { mediaTraceId: traceId } : {}),
+              ...(traceId ? { reason: 'storage_unconfigured' } : {}),
             });
             return;
           }
@@ -1605,6 +1663,7 @@ io.on(
 
           const createdAt = new Date();
           const expiresAt = new Date(createdAt.getTime() + MEDIA_UPLOAD_TTL_MS);
+          stage = 'pending_create';
           await PendingMediaUpload.create({
             mediaPath,
             userId: socket.userId,
@@ -1618,7 +1677,15 @@ io.on(
             createdAt,
             expiresAt,
           });
+          if (chatType === 'friend') {
+            console.log('Friend media: pending upload created', {
+              traceId,
+              mediaType: media.type,
+              sizeBytes: media.size,
+            });
+          }
 
+          stage = 'signed_upload_url';
           const {
             data: upload,
             error: uploadError,
@@ -1631,6 +1698,11 @@ io.on(
               uploadError ||
               new Error('No signed media upload URL returned.')
             );
+          }
+          if (chatType === 'friend') {
+            console.log('Friend media: signed upload capability created', {
+              traceId,
+            });
           }
 
           if (
@@ -1656,6 +1728,7 @@ io.on(
               duration: media.duration || 0,
               randomSessionId: randomSessionId || '',
               expiresAt: expiresAt.getTime(),
+              ...(traceId ? { mediaTraceId: traceId } : {}),
             }
           );
 
@@ -1663,17 +1736,42 @@ io.on(
             success: true,
             mediaPath,
             uploadUrl: upload.signedUrl,
+            ...(traceId ? { mediaTraceId: traceId } : {}),
+            ...(traceId ? { reason: 'accepted' } : {}),
           });
 
+          if (chatType === 'friend') {
+            console.log('Friend media: upload authorization accepted', {
+              traceId,
+              mediaType: media.type,
+              sizeBytes: media.size,
+            });
+          }
+
         } catch (error) {
-          console.error(
-            'Media upload request error:',
-            error
-          );
+          if (chatType === 'friend') {
+            console.error('Friend media: upload preparation failed', {
+              traceId,
+              stage,
+              errorCode: getSafeMediaErrorCode(error),
+            });
+          } else {
+            console.error('Media upload request error:', error);
+          }
 
           respond({
             success: false,
             message: 'Could not prepare the media upload.',
+            ...(traceId ? { mediaTraceId: traceId } : {}),
+            ...(traceId ? {
+              reason: stage === 'pending_create'
+                ? 'pending_create_failed'
+                : stage === 'signed_upload_url'
+                  ? 'signed_url_failed'
+                  : stage === 'storage_client'
+                    ? 'storage_client_failed'
+                  : 'authorization_failed',
+            } : {}),
           });
         }
       }
@@ -1990,7 +2088,11 @@ io.on(
         senderId,
         receiverId,
         mediaPath,
+        mediaTraceId,
       }) => {
+        const traceId = getSafeMediaTraceId(mediaTraceId);
+        let stage = 'authorization';
+
         try {
           if (
             !senderId ||
@@ -1998,10 +2100,16 @@ io.on(
             !mediaPath ||
             socket.userId !== senderId
           ) {
+            console.log('Friend media: message rejected', {
+              traceId,
+              reason: 'invalid_payload',
+            });
             socket.emit(
               'friend-message-error',
               {
                 message: 'Invalid friend media message.',
+                mediaTraceId: traceId,
+                reason: 'invalid_payload',
               }
             );
             return;
@@ -2023,20 +2131,32 @@ io.on(
           );
 
           if (!sender || !receiver || !friends || blocked) {
+            console.log('Friend media: message rejected', {
+              traceId,
+              reason: 'friendship_or_block_check_failed',
+            });
             socket.emit(
               'friend-message-error',
               {
                 message:
                   'You can only share media with current friends.',
+                mediaTraceId: traceId,
+                reason: 'friendship_or_block_check_failed',
               }
             );
             return;
           }
 
+          console.log('Friend media: message authorization accepted', {
+            traceId,
+          });
+
+          stage = 'upload_verification';
           const media =
             await consumePendingMediaUpload(
               socket,
-              mediaPath
+              mediaPath,
+              traceId
             );
 
           if (
@@ -2044,15 +2164,22 @@ io.on(
             media.chatType !== 'friend' ||
             media.receiverId !== receiverId
           ) {
+            console.log('Friend media: message rejected', {
+              traceId,
+              reason: 'upload_verification_failed',
+            });
             socket.emit(
               'friend-message-error',
               {
                 message: 'The media upload could not be verified.',
+                mediaTraceId: traceId,
+                reason: 'upload_verification_failed',
               }
             );
             return;
           }
 
+          stage = 'message_persistence';
           const savedMessage = await Message.create({
             senderId,
             receiverId,
@@ -2065,10 +2192,18 @@ io.on(
             mediaRetention: 'friend',
             seen: false,
           });
+          console.log('Friend media: message persisted', {
+            traceId,
+            mediaType: media.type,
+            sizeBytes: media.size,
+            retention: 'friend',
+          });
 
+          stage = 'pending_finalization';
           await finalizePendingMediaUpload(mediaPath, savedMessage._id);
           socket.pendingMediaUploads.delete(mediaPath);
 
+          stage = 'message_data';
           const messageData =
             await toMessageData(savedMessage);
           const receiverSocketId =
@@ -2077,9 +2212,13 @@ io.on(
           if (receiverSocketId) {
             io.to(receiverSocketId).emit(
               'friend-message',
-              messageData
+              { ...messageData, mediaTraceId: traceId }
             );
           }
+          console.log('Friend media: receiver delivery outcome', {
+            traceId,
+            outcome: receiverSocketId ? 'emitted' : 'offline',
+          });
 
           const receiverSocket = receiverSocketId
             ? io.sockets.sockets.get(receiverSocketId)
@@ -2100,18 +2239,26 @@ io.on(
 
           socket.emit(
             'friend-message-sent',
-            messageData
+            { ...messageData, mediaTraceId: traceId }
           );
+          console.log('Friend media: friend-message-sent emitted', {
+            traceId,
+          });
 
         } catch (error) {
-          console.error(
-            'Friend media message error:',
-            error
-          );
+          console.error('Friend media: message processing failed', {
+            traceId,
+            stage,
+            errorCode: getSafeMediaErrorCode(error),
+          });
           socket.emit(
             'friend-message-error',
             {
               message: 'Could not send media.',
+              mediaTraceId: traceId,
+              reason: stage === 'message_persistence'
+                ? 'persistence_failed'
+                : 'processing_failed',
             }
           );
         }
