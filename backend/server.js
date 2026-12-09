@@ -469,11 +469,91 @@ async function getUserProfile(userId) {
     .lean();
 }
 
+// Random media is stored for retention, outside Friend Chat history.
+const friendHistoryFilter = { mediaRetention: { $ne: 'random' } };
+
+const summaryRequests = new Map();
+const summaryPaceMs = 750;
+const summaryBudgetMs = 4000;
+
+function notifyConversationChange(userIds, { revoked = false, refreshRequests = false } = {}) {
+  for (const userId of userIds) {
+    const revokedFriendId = revoked ? userIds.find((id) => id !== userId) : undefined;
+    if (revokedFriendId) summaryRequests.get(userId)?.add(revokedFriendId);
+    const socketId = onlineUsers[userId];
+    if (socketId) {
+      io.to(socketId).emit('friend-conversation-summaries-changed', { revokedFriendId, refreshRequests });
+    }
+  }
+}
+
+async function getSummaryFriends(userId, deadline) {
+  const viewer = await User.findOne({ userId }).select('friends blockedUsers')
+    .maxTimeMS(deadline()).lean();
+  if (!viewer?.friends?.length) return [];
+
+  return User.find({
+    userId: { $in: viewer.friends, $nin: [...(viewer.blockedUsers || []), userId] },
+    friends: userId,
+    blockedUsers: { $ne: userId },
+  }).select('userId name age gender -_id').maxTimeMS(deadline()).lean();
+}
+
+async function getFriendConversationSummaries(userId) {
+  const expiresAt = Date.now() + summaryBudgetMs;
+  const deadline = () => {
+    const remaining = expiresAt - Date.now();
+    if (remaining <= 0) throw new Error('Conversation summary deadline exceeded');
+    return Math.min(remaining, 1500);
+  };
+  const friends = await getSummaryFriends(userId, deadline);
+  if (!friends.length) return [];
+
+  const summarizeFriend = async (friend) => {
+    const incoming = { ...friendHistoryFilter, senderId: friend.userId, receiverId: userId };
+    const outgoing = { ...friendHistoryFilter, senderId: userId, receiverId: friend.userId };
+    const latestInDirection = (filter) => Message.findOne(filter)
+      .select('text mediaType createdAt seen').sort({ createdAt: -1 })
+      .maxTimeMS(deadline()).lean();
+    const [latestIncoming, latestOutgoing] = await Promise.all([
+      latestInDirection(incoming),
+      latestInDirection(outgoing),
+    ]);
+    const hasUnread = Boolean(latestIncoming && (
+      latestIncoming.seen !== true ||
+      await Message.exists({ ...incoming, seen: { $ne: true } })
+        .sort({ createdAt: -1 }).maxTimeMS(deadline())
+    ));
+    const latest = !latestOutgoing || latestIncoming?.createdAt > latestOutgoing.createdAt
+      ? latestIncoming : latestOutgoing;
+    const type = latest?.mediaType === 'image' ? 'Photo'
+      : latest?.mediaType === 'video' ? 'Video' : 'Text';
+    return {
+      ...friend,
+      latestMessage: latest ? {
+        preview: type === 'Text' ? (latest.text || '').slice(0, 240) : type,
+        type,
+        createdAt: latest.createdAt,
+      } : null,
+      hasUnread,
+    };
+  };
+
+  const conversations = [];
+  // Each direction uses the existing senderId, receiverId, createdAt index.
+  // Limit concurrent seeks even on accounts with many friends.
+  for (let offset = 0; offset < friends.length; offset += 4) {
+    conversations.push(...await Promise.all(friends.slice(offset, offset + 4).map(summarizeFriend)));
+  }
+
+  const currentFriends = await getSummaryFriends(userId, deadline);
+  const authorizedIds = new Set(currentFriends.map((friend) => friend.userId));
+  return conversations.filter((conversation) => authorizedIds.has(conversation.userId));
+}
+
 async function getChatHistory(userA, userB) {
   return Message.find({
-    // Random media is persisted only for retention and must not surface as
-    // friend-chat history if the same users later become friends.
-    mediaRetention: { $ne: 'random' },
+    ...friendHistoryFilter,
     $or: [
       {
         senderId: userA,
@@ -2012,6 +2092,7 @@ io.on(
                 text.trim(),
               seen: false,
             });
+          notifyConversationChange([senderId, receiverId]);
 
           const messageData =
             await toMessageData(savedMessage);
@@ -2192,6 +2273,7 @@ io.on(
             mediaRetention: 'friend',
             seen: false,
           });
+          notifyConversationChange([senderId, receiverId]);
           console.log('Friend media: message persisted', {
             traceId,
             mediaType: media.type,
@@ -2349,6 +2431,8 @@ io.on(
               }
             );
 
+            notifyConversationChange([userId, friendId]);
+
             const senderSocketId =
               onlineUsers[friendId];
 
@@ -2461,9 +2545,11 @@ io.on(
             return;
           }
 
+          const seenChanged = message.seen !== true;
           message.seen = true;
 
           await message.save();
+          if (seenChanged) notifyConversationChange([userId, message.senderId]);
 
           const senderSocketId =
             onlineUsers[
@@ -2900,10 +2986,40 @@ io.on(
     // GET FRIEND DATA
     // ==================================================
 
+    socket.on('get-friend-conversation-summaries', async (respond) => {
+      if (typeof respond !== 'function') return;
+
+      const userId = socket.userId;
+      if (!userId) {
+        respond({ success: false });
+        return;
+      }
+
+      if (summaryRequests.has(userId)) {
+        respond({ success: false, retryAfterMs: summaryPaceMs });
+        return;
+      }
+
+      const revokedFriends = new Set();
+      summaryRequests.set(userId, revokedFriends);
+      try {
+        const conversations = await getFriendConversationSummaries(userId);
+        respond({
+          success: true,
+          conversations: conversations.filter((friend) => !revokedFriends.has(friend.userId)),
+        });
+      } catch (error) {
+        console.error('Friend conversation summary error:', error.message);
+        respond({ success: false });
+      } finally {
+        setTimeout(() => summaryRequests.delete(userId), summaryPaceMs).unref();
+      }
+    });
+
     socket.on(
       'get-friend-data',
       async (data = {}) => {
-        const { userId, requestId } = data;
+        const { userId, requestId, requestsOnly } = data;
         const sendFriendData = (result) => {
           socket.emit('friend-data', {
             ...result,
@@ -2923,7 +3039,7 @@ io.on(
           }
 
           if (
-            socket.userId &&
+            !socket.userId ||
             socket.userId !==
               userId
           ) {
@@ -2956,7 +3072,7 @@ io.on(
 
           const [friendUsers, pendingRequests] =
             await Promise.all([
-              User.find({
+              requestsOnly === true ? [] : User.find({
                 userId: {
                   $in: friendIds,
                 },
@@ -2971,23 +3087,14 @@ io.on(
                 .lean(),
             ]);
 
-          const senderIds =
-            pendingRequests.map(
-              (request) =>
-                request.fromUserId
-            );
-
-          const senders =
-            await User.find({
-              userId: {
-                $in:
-                  senderIds,
-              },
-            })
-              .select(
-                'userId name age gender'
-              )
-              .lean();
+          const peers = await User.find({
+            userId: {
+              $in: pendingRequests.map((request) => request.fromUserId),
+              $nin: user.blockedUsers || [],
+            },
+            blockedUsers: { $ne: userId },
+          }).select('userId name age gender').lean();
+          const peersById = new Map(peers.map((peer) => [peer.userId, peer]));
 
           const friends =
             friendUsers.map(
@@ -3009,40 +3116,21 @@ io.on(
               })
             );
 
-          const requests =
-            pendingRequests.map(
-              (request) => {
-                const sender =
-                  senders.find(
-                    (item) =>
-                      item.userId ===
-                      request.fromUserId
-                  );
+          const requests = [];
+          for (const request of pendingRequests) {
+            const peer = peersById.get(request.fromUserId);
+            if (!peer) continue;
 
-                return {
-                  requestId:
-                    request._id.toString(),
-
-                  fromUserId:
-                    request.fromUserId,
-
-                  toUserId:
-                    request.toUserId,
-
-                  name:
-                    sender?.name ||
-                    'QELUNO User',
-
-                  age:
-                    sender?.age ||
-                    '',
-
-                  gender:
-                    sender?.gender ||
-                    '',
-                };
-              }
-            );
+            const entry = {
+              requestId: request._id.toString(),
+              fromUserId: request.fromUserId,
+              toUserId: request.toUserId,
+              name: peer.name || 'QELUNO User',
+              age: peer.age || '',
+              gender: peer.gender || '',
+            };
+            requests.push(entry);
+          }
 
           sendFriendData({
             success: true,
@@ -3220,6 +3308,8 @@ io.on(
               },
             }
           );
+
+          notifyConversationChange([request.fromUserId, request.toUserId]);
 
           socket.emit(
             'friend-request-result',
@@ -3485,6 +3575,8 @@ io.on(
             }
           );
 
+          notifyConversationChange([userId, friendId], { revoked: true });
+
           // Do not allow an older pending request between these users to
           // recreate the friendship after either side removes it.
           await FriendRequest.updateMany(
@@ -3507,6 +3599,8 @@ io.on(
               },
             }
           );
+
+          notifyConversationChange([userId, friendId], { refreshRequests: true });
 
           // IMPORTANT:
           // We DO NOT delete messages.
@@ -3650,6 +3744,8 @@ io.on(
             }
           );
 
+          notifyConversationChange([userId, blockedUserId], { revoked: true });
+
           // Cancel pending requests
           await FriendRequest.updateMany(
             {
@@ -3683,6 +3779,8 @@ io.on(
               },
             }
           );
+
+          notifyConversationChange([userId, blockedUserId], { refreshRequests: true });
 
           // If they are currently
           // chatting as strangers,
