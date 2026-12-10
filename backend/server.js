@@ -5,6 +5,7 @@ const FriendRequest = require('./models/FriendRequest');
 const Message = require('./models/Message');
 const PendingMediaUpload = require('./models/PendingMediaUpload');
 const Report = require('./models/Report');
+const GenderMatch = require('./models/GenderMatch');
 const { cert, getApps, initializeApp } = require('firebase-admin/app');
 const { getAuth } = require('firebase-admin/auth');
 const { getMessaging } = require('firebase-admin/messaging');
@@ -12,6 +13,12 @@ const { createClient } = require('@supabase/supabase-js');
 const { randomUUID } = require('crypto');
 const http = require('http');
 const { Server } = require('socket.io');
+const { createWalletEngine, mountWalletRoutes, walletTestEnabled, assertWalletTestConnection } = require('./wallet');
+const { mountAdMobCallback } = require('./wallet-rewards');
+const {
+  createPaidFeaturePolicy, hostedWalletEnabled, protectHostedCutover, HOSTED_WALLET_DATABASE,
+  legacyPaidSearch, UPGRADE_REQUIRED, PAID_FEATURES_PAUSED,
+} = require('./wallet-cutover');
 
 // =========================
 // APP
@@ -31,9 +38,11 @@ const io = new Server(server, {
 // QUEUES
 // =========================
 
-let maleQueue = [];
-let femaleQueue = [];
-let randomQueue = [];
+const maleQueue = [];
+const femaleQueue = [];
+const randomQueue = [];
+let lastMatchSearch = Promise.resolve();
+let secureWallet;
 
 // =========================
 // ACTIVE PAIRS
@@ -152,7 +161,7 @@ io.use(async (socket, next) => {
   try {
     const token = socket.handshake.auth?.token;
     if (typeof token !== 'string' || !token) return next(new Error('Authentication required'));
-    const decodedToken = await getFirebaseAuth().verifyIdToken(token);
+    const decodedToken = await getFirebaseAuth().verifyIdToken(token, Boolean(secureWallet));
     socket.userId = decodedToken.uid;
     return next();
   } catch (error) {
@@ -191,17 +200,10 @@ function getSupabaseStorage() {
 // =========================
 
 function removeFromAllQueues(socketId) {
-  maleQueue = maleQueue.filter(
-    (u) => u.socketId !== socketId
-  );
-
-  femaleQueue = femaleQueue.filter(
-    (u) => u.socketId !== socketId
-  );
-
-  randomQueue = randomQueue.filter(
-    (u) => u.socketId !== socketId
-  );
+  for (const queue of [maleQueue, femaleQueue, randomQueue]) {
+    const index = queue.findIndex((user) => user.socketId === socketId);
+    if (index !== -1) queue.splice(index, 1);
+  }
 }
 
 function isSocketSearching(socketId) {
@@ -1009,6 +1011,144 @@ function acceptsGender(
   );
 }
 
+function genderMatchKey(userData) {
+  return userData.genderMatchId && JSON.stringify([userData.userId, userData.genderMatchId]);
+}
+
+function resetGenderMatch(socket, userData) {
+  const id = userData.genderMatchId;
+  userData.genderFilter = 'Random';
+  delete userData.genderMatchId;
+  if (id) socket.emit('gender-match-consumed', id);
+}
+
+async function applyGenderMatch(socket, userData) {
+  if (secureWallet) return;
+  const key = genderMatchKey(userData);
+  if (!key) return;
+  const purchase = await GenderMatch.getPurchase(key, userData.genderFilter);
+  if (purchase.consumed) {
+    resetGenderMatch(socket, userData);
+  } else {
+    userData.genderFilter = purchase.gender;
+  }
+}
+
+function walletMatchProfile(userData) {
+  const { userId, name, age, gender } = userData;
+  return { userId, name, age, gender };
+}
+
+function notifyNewFriendRequest(toUserId, fromUserId, requestId, sender) {
+  const receiverSocketId = onlineUsers[toUserId];
+  if (receiverSocketId) {
+    io.to(receiverSocketId).emit('new-friend-request', {
+      requestId, fromUserId, toUserId,
+      name: sender.name, age: sender.age, gender: sender.gender,
+    });
+  }
+}
+
+function notifyWalletChanged(uid) {
+  for (const socket of io.sockets.sockets.values()) {
+    if (socket.userId === uid) socket.emit('wallet:changed');
+  }
+}
+
+async function verifyWalletSocket(socket) {
+  const token = socket.handshake.auth?.token;
+  if (typeof token !== 'string' || !socket.userId) return false;
+  try {
+    const identity = await getFirebaseAuth().verifyIdToken(token, true);
+    return identity.uid === socket.userId && socket.connected;
+  } catch {
+    return false;
+  }
+}
+
+async function deliverWalletFriendNotices(socket) {
+  if (!secureWallet || !socket?.connected || !socket.userId || socket.walletNoticeFlush) return;
+  socket.walletNoticeFlush = true;
+  try {
+    const notices = await secureWallet.friendRequests.pendingNotices(socket.userId);
+    if (!notices.length || !await verifyWalletSocket(socket)) return;
+    await Promise.all(notices.map((request) => new Promise((resolve) => {
+      if (!socket.connected) return resolve();
+      socket.timeout(5000).emit('new-friend-request', {
+        requestId: request._id.toString(), fromUserId: request.fromUserId, toUserId: request.toUserId,
+        ...request.walletNotice.sender,
+      }, (error, acknowledged) => {
+        if (error || acknowledged !== true) return resolve();
+        secureWallet.friendRequests.acknowledgeNotice(socket.userId, request._id)
+          .catch((cause) => console.error('Wallet friend notice acknowledgment failed:', cause.name))
+          .finally(resolve);
+      });
+    })));
+  } catch (error) {
+    console.error('Wallet friend notice delivery failed:', error.name);
+  } finally {
+    socket.walletNoticeFlush = false;
+  }
+}
+
+const walletFriendRequestMessages = {
+  unauthorized: 'User verification failed.',
+  invalid_recipient: 'Invalid user information.',
+  invalid_operation: 'This request requires the wallet-enabled app.',
+  recipient_unavailable: 'User not found.',
+  recipient_blocked: 'You cannot add this user.',
+  already_friends: 'You are already friends.',
+  request_already_sent: 'Friend request already sent.',
+  incoming_request_pending: 'This user already sent you a friend request.',
+  insufficient_coins: 'You need 1 available wallet coin to send a friend request.',
+  wallet_unavailable: 'Your wallet is unavailable.',
+  operation_conflict: 'This request could not be retried.',
+  paid_features_paused: PAID_FEATURES_PAUSED.message,
+};
+
+function deliverWalletMatch(socket, match, enterChat) {
+  const partner = match.members.find((member) => member.uid !== socket.userId);
+  socket.walletMatchId = match._id;
+  const partnerSocket = [...io.sockets.sockets.values()].find((candidate) =>
+    candidate.userId === partner.uid && candidate.walletMatchId === match._id &&
+    (!pairs[candidate.id] || pairs[candidate.id] === socket.id));
+  const connected = Boolean(partnerSocket && (!pairs[socket.id] || pairs[socket.id] === partnerSocket.id));
+  if (connected) {
+    pairs[socket.id] = partnerSocket.id;
+    pairs[partnerSocket.id] = socket.id;
+    pairSessionIds[socket.id] = match._id;
+    pairSessionIds[partnerSocket.id] = match._id;
+    partnerSocket.emit('wallet:partner-restored', {
+      matchId: match._id,
+      partner: match.members.find((member) => member.uid === socket.userId).profile,
+    });
+  }
+  if (enterChat) {
+    socket.emit('matched', partner.profile, { kind: 'human', walletMatchId: match._id, waitingForPartner: !connected });
+  }
+  return { connected, partner: partner.profile };
+}
+
+function waitForWalletMatchReadiness(socket) {
+  return new Promise((resolve) => {
+    socket.timeout(5000).emit('wallet:match-ready', {}, (error, ready) => {
+      resolve(!error && ready === true);
+    });
+  });
+}
+
+function queueStranger(socket, userData) {
+  const queue = userData.gender === 'Male' ? maleQueue
+    : userData.gender === 'Female' ? femaleQueue
+    : randomQueue;
+  queue.push({ socketId: socket.id, userData, attempt: socket.searchAttempt });
+}
+
+function isQueuedSearchCurrent(candidate) {
+  return isSocketSearching(candidate.socketId) &&
+    io.sockets.sockets.get(candidate.socketId).searchAttempt === candidate.attempt;
+}
+
 function areGenderPreferencesCompatible(
   currentUserData,
   candidateUserData
@@ -1043,7 +1183,7 @@ async function findEligiblePartner(
     if (
       !candidate ||
       candidate.socketId === currentSocketId ||
-      !isSocketSearching(candidate.socketId)
+      !isQueuedSearchCurrent(candidate)
     ) {
       continue;
     }
@@ -1052,6 +1192,17 @@ async function findEligiblePartner(
       candidate.userData?.userId;
 
     if (!candidateUserId) {
+      continue;
+    }
+
+    if (secureWallet && (currentUserData.purchaseId || candidate.userData.purchaseId) &&
+        (!currentUserData.walletSearchId || !candidate.userData.walletSearchId)) {
+      queue.push(candidate);
+      continue;
+    }
+
+    if (candidateUserId === currentUserData.userId) {
+      queue.push(candidate);
       continue;
     }
 
@@ -1069,7 +1220,7 @@ async function findEligiblePartner(
         candidateUserId
       );
 
-      if (isSocketSearching(candidate.socketId)) {
+      if (isQueuedSearchCurrent(candidate)) {
         queue.push(candidate);
       }
 
@@ -1078,19 +1229,46 @@ async function findEligiblePartner(
 
     // The database lookup above yields to the event loop. The candidate may
     // have cancelled, disconnected, or matched while it was in progress.
-    if (!isSocketSearching(candidate.socketId)) {
+    if (!isQueuedSearchCurrent(candidate)) {
       continue;
     }
 
+    try {
+      const candidateSocket = io.sockets.sockets.get(candidate.socketId);
+      if (secureWallet && candidate.userData.purchaseId) {
+        const { purchaseId, walletSearchId } = candidate.userData;
+        try {
+          await secureWallet.genderMatch.prepareSearch(candidateUserId, purchaseId, walletSearchId);
+        } catch (error) {
+          if (error.code !== 'completed_purchase' && error.code !== 'invalid_purchase') throw error;
+          const recovered = await secureWallet.genderMatch.findBySearch(candidateUserId, walletSearchId);
+          if (isQueuedSearchCurrent(candidate)) {
+            candidateSocket.isSearching = false;
+            if (recovered && !await isBlockedBetween(
+              candidateUserId, recovered.members.find((member) => member.uid !== candidateUserId).uid
+            ) && candidateSocket.connected && candidateSocket.searchAttempt === candidate.attempt) {
+              deliverWalletMatch(candidateSocket, recovered, true);
+            } else {
+              candidateSocket.emit('wallet:search-error', error.code);
+            }
+          }
+          continue;
+        }
+      } else {
+        await applyGenderMatch(candidateSocket, candidate.userData);
+      }
+    } catch (error) {
+      if (isQueuedSearchCurrent(candidate)) queue.push(candidate);
+      throw error;
+    }
+    if (!isQueuedSearchCurrent(candidate)) continue;
     if (
       !areGenderPreferencesCompatible(
         currentUserData,
         candidate.userData
       )
     ) {
-      if (isSocketSearching(candidate.socketId)) {
-        queue.push(candidate);
-      }
+      queue.push(candidate);
       continue;
     }
 
@@ -1112,6 +1290,70 @@ io.on(
     socket.pendingMediaUploads = new Map();
     socket.connectionOrder =
       connectionSequence += 1;
+
+    const walletAction = (handler) => async (payload, acknowledge) => {
+      if (typeof acknowledge !== 'function') return;
+      if (!secureWallet || !socket.userId) return acknowledge({ error: 'wallet_unavailable' });
+      if (payload?.walletUid !== undefined && payload.walletUid !== socket.userId) {
+        return acknowledge({ error: 'wallet_context_changed' });
+      }
+      if (!await verifyWalletSocket(socket)) return acknowledge({ error: 'unauthorized' });
+      try {
+        acknowledge(await handler(payload ?? {}));
+      } catch (error) {
+        acknowledge({ error: error.status ? error.code : 'wallet_unavailable' });
+      }
+    };
+
+    socket.on('wallet:snapshot', walletAction(() =>
+      secureWallet.getSnapshot(socket.userId, { initialize: !paidFeaturePolicy.paused })
+    ));
+
+    socket.on('wallet:gender-match', walletAction(async ({ gender, requestId }) => {
+      if (paidFeaturePolicy.paused) {
+        if (gender !== undefined) return PAID_FEATURES_PAUSED;
+        const { wallet, purchase } = await secureWallet.getSnapshot(socket.userId, { initialize: false });
+        return { purchase, balance: wallet.balance, walletVersion: wallet.version };
+      }
+      const wallet = await secureWallet.initializeWallet(socket.userId);
+      const purchase = gender === undefined
+        ? await secureWallet.genderMatch.getPurchaseToResume(socket.userId)
+        : await secureWallet.genderMatch.reserve(socket.userId, gender, requestId);
+      const snapshot = gender === undefined ? wallet : await secureWallet.getWallet(socket.userId);
+      if (gender !== undefined) notifyWalletChanged(socket.userId);
+      return { purchase, balance: snapshot.balance, walletVersion: snapshot.version };
+    }));
+
+    socket.on('wallet:release-gender-match', walletAction(async ({ purchaseId }) => {
+      await secureWallet.genderMatch.release(socket.userId, purchaseId);
+      notifyWalletChanged(socket.userId);
+      return { released: true };
+    }));
+
+    socket.on('wallet:reward-start', walletAction(async ({ placement, gateId }) => {
+      if (paidFeaturePolicy.paused) return PAID_FEATURES_PAUSED;
+      await secureWallet.initializeWallet(socket.userId);
+      return secureWallet.rewards.start(socket.userId, placement, gateId);
+    }));
+
+    socket.on('wallet:reward-status', walletAction(async ({ placement, gateId, attemptId }) => {
+      const result = await secureWallet.rewards.status(socket.userId, placement, gateId, attemptId);
+      return { ...result, wallet: await secureWallet.getWallet(socket.userId) };
+    }));
+
+    socket.on('wallet:match-entered', walletAction(async ({ matchId }) => {
+      const attempt = {};
+      socket.walletEntryAttempt = attempt;
+      const match = await secureWallet.genderMatch.enter(socket.userId, matchId);
+      const partner = match?.members.find((member) => member.uid !== socket.userId);
+      if (!partner || await isBlockedBetween(socket.userId, partner.uid)) return { error: 'match_unavailable' };
+      if (!socket.connected || socket.walletEntryAttempt !== attempt || socket.isSearching ||
+          (pairs[socket.id] && pairSessionIds[socket.id] !== matchId)) {
+        return { error: 'match_unavailable' };
+      }
+      socket.walletMatchEntered = true;
+      return deliverWalletMatch(socket, match, false);
+    }));
 
     console.log(
       'User Connected:',
@@ -1224,6 +1466,7 @@ io.on(
               userId: userId,
             }
           );
+          if (secureWallet) void deliverWalletFriendNotices(socket);
 
         } catch (error) {
           console.error(
@@ -1360,6 +1603,8 @@ io.on(
     socket.on(
       'find-stranger',
       async (userData) => {
+        let attempt;
+        let finishSearch;
         try {
           if (!socket.userId || !userData) {
             socket.emit('searching');
@@ -1391,6 +1636,84 @@ io.on(
           }
 
           socket.isSearching = true;
+          socket.walletEntryAttempt = undefined;
+          attempt = {};
+          socket.searchAttempt = attempt;
+
+          // Reserve one matching turn so concurrent searches see each other's queues.
+          const previousSearch = lastMatchSearch;
+          lastMatchSearch = new Promise((resolve) => { finishSearch = resolve; });
+          await previousSearch;
+          if (!socket.connected || !socket.isSearching || socket.searchAttempt !== attempt) return;
+
+          if (paidFeaturePolicy.enforced) {
+            if (legacyPaidSearch(userData)) {
+              socket.isSearching = false;
+              socket.emit('wallet:search-error', UPGRADE_REQUIRED.error, UPGRADE_REQUIRED.message);
+              return;
+            }
+            if (!secureWallet) {
+              socket.isSearching = false;
+              socket.emit('wallet:search-error', 'wallet_unavailable');
+              return;
+            }
+            if (!await verifyWalletSocket(socket)) {
+              if (socket.searchAttempt === attempt) {
+                socket.isSearching = false;
+                socket.emit('wallet:search-error', 'unauthorized');
+              }
+              return;
+            }
+            const { walletSearchId, genderMatchId } = userData;
+            const profile = await User.findOne({ userId: socket.userId }).select('userId name age gender').lean();
+            if (!profile || !socket.connected || !socket.isSearching || socket.searchAttempt !== attempt) {
+              if (socket.searchAttempt === attempt) {
+                socket.isSearching = false;
+                if (!profile) socket.emit('wallet:search-error', 'profile_required');
+              }
+              return;
+            }
+            const recovered = await secureWallet.genderMatch.findBySearch(socket.userId, walletSearchId);
+            if (recovered && (recovered.members.find((member) => member.uid === socket.userId).purchaseId ?? null) !==
+                (genderMatchId ?? null)) {
+              socket.isSearching = false;
+              socket.emit('wallet:search-error', 'invalid_purchase');
+              return;
+            }
+            if (recovered) {
+              const blocked = await isBlockedBetween(
+                socket.userId, recovered.members.find((member) => member.uid !== socket.userId).uid
+              );
+              if (!socket.connected || !socket.isSearching || socket.searchAttempt !== attempt) return;
+              socket.isSearching = false;
+              if (blocked) {
+                await secureWallet.genderMatch.close(socket.userId, recovered._id);
+                for (const member of recovered.members) notifyWalletChanged(member.uid);
+                socket.emit('wallet:search-error', 'match_unavailable');
+              } else {
+                deliverWalletMatch(socket, recovered, true);
+              }
+              return;
+            }
+            if (paidFeaturePolicy.paused && genderMatchId != null) {
+              socket.isSearching = false;
+              socket.emit('wallet:search-error', PAID_FEATURES_PAUSED.error, PAID_FEATURES_PAUSED.message);
+              return;
+            }
+            const search = walletSearchId == null && genderMatchId == null
+              ? { genderFilter: 'Random' }
+              : await secureWallet.genderMatch.prepareSearch(socket.userId, genderMatchId, walletSearchId);
+            userData = { ...walletMatchProfile(profile), genderFilter: search.genderFilter,
+              walletSearchId: search.searchId, purchaseId: search.purchaseId };
+          } else {
+            const paidFilter = userData.genderFilter === 'Male' || userData.genderFilter === 'Female';
+            if (!paidFilter) userData.genderFilter = 'Random';
+            if (!paidFilter || typeof userData.genderMatchId !== 'string' || userData.genderMatchId.length > 100) {
+              delete userData.genderMatchId;
+            }
+            await applyGenderMatch(socket, userData);
+          }
+          if (!socket.connected || !socket.isSearching || socket.searchAttempt !== attempt) return;
 
           // Remove this user from
           // every queue first.
@@ -1477,34 +1800,119 @@ io.on(
           // MATCH FOUND
           // =========================
 
-          if (
-            partner &&
-            partner.socketId !==
-              socket.id
-          ) {
-            // Do not pair a socket that left the queue while the blocked-user
-            // lookup was pending.
-            if (!isSocketSearching(partner.socketId)) {
-              socket.isSearching = false;
-              socket.emit('searching');
-              return;
+          if (!isSocketSearching(socket.id) || socket.searchAttempt !== attempt) {
+            if (partner && isQueuedSearchCurrent(partner)) {
+              queueStranger(io.sockets.sockets.get(partner.socketId), partner.userData);
             }
+            return;
+          }
 
-            socket.isSearching = false;
-
+          if (partner && isQueuedSearchCurrent(partner)) {
             const partnerSocket =
               io.sockets.sockets.get(
                 partner.socketId
               );
 
-            partnerSocket.isSearching = false;
-
-            pairs[
-              socket.id
-            ] =
-              partner.socketId;
-
             const randomSessionId = randomUUID();
+            if (secureWallet && (userData.purchaseId || partner.userData.purchaseId)) {
+              const isLive = () => isSocketSearching(socket.id) && socket.searchAttempt === attempt &&
+                isQueuedSearchCurrent(partner);
+              const requeue = () => {
+                if (isSocketSearching(socket.id) && socket.searchAttempt === attempt) queueStranger(socket, userData);
+                if (isQueuedSearchCurrent(partner)) queueStranger(partnerSocket, partner.userData);
+              };
+              const readiness = await Promise.all([waitForWalletMatchReadiness(socket), waitForWalletMatchReadiness(partnerSocket)]);
+              if (!readiness.every(Boolean) || !isLive()) {
+                requeue();
+                return;
+              }
+              const [currentVerified, partnerVerified] = await Promise.all([
+                verifyWalletSocket(socket), verifyWalletSocket(partnerSocket),
+              ]);
+              if (!currentVerified && socket.searchAttempt === attempt) {
+                socket.isSearching = false;
+                socket.emit('wallet:search-error', 'unauthorized');
+              }
+              if (!partnerVerified && partnerSocket.searchAttempt === partner.attempt) {
+                partnerSocket.isSearching = false;
+                partnerSocket.emit('wallet:search-error', 'unauthorized');
+              }
+              if (!isLive() || await isBlockedBetween(socket.userId, partnerSocket.userId)) {
+                requeue();
+                return;
+              }
+              const participant = (data) => ({
+                uid: data.userId, searchId: data.walletSearchId,
+                purchaseId: data.purchaseId, profile: walletMatchProfile(data),
+              });
+              let match;
+              try {
+                match = await secureWallet.genderMatch.fulfill(
+                  randomSessionId, [participant(userData), participant(partner.userData)], isLive
+                );
+              } catch (error) {
+                if (error.code === 'match_cancelled') {
+                  requeue();
+                  return;
+                }
+                if (isQueuedSearchCurrent(partner)) queueStranger(partnerSocket, partner.userData);
+                throw error;
+              }
+              for (const member of match.members) {
+                if (member.purchaseId) notifyWalletChanged(member.uid);
+              }
+              const currentReady = isSocketSearching(socket.id) && socket.searchAttempt === attempt;
+              const partnerReady = isQueuedSearchCurrent(partner);
+              if (currentReady) {
+                socket.isSearching = false;
+                socket.walletMatchId = match._id;
+                socket.walletMatchEntered = false;
+              }
+              if (partnerReady) {
+                partnerSocket.isSearching = false;
+                partnerSocket.walletMatchId = match._id;
+                partnerSocket.walletMatchEntered = false;
+              }
+              if (currentReady) deliverWalletMatch(socket, match, true);
+              if (partnerReady) deliverWalletMatch(partnerSocket, match, true);
+              return;
+            }
+
+            const purchaseKeys = [genderMatchKey(userData), genderMatchKey(partner.userData)].filter(Boolean);
+            let fulfilled;
+            try {
+              fulfilled = secureWallet ? true : await GenderMatch.fulfillPurchases(randomSessionId, purchaseKeys);
+            } catch (error) {
+              if (isQueuedSearchCurrent(partner)) queueStranger(partnerSocket, partner.userData);
+              throw error;
+            }
+            if (!fulfilled) {
+              if (isQueuedSearchCurrent(partner)) queueStranger(partnerSocket, partner.userData);
+              if (isSocketSearching(socket.id) && socket.searchAttempt === attempt) {
+                await applyGenderMatch(socket, userData);
+                if (isSocketSearching(socket.id) && socket.searchAttempt === attempt) {
+                  queueStranger(socket, userData);
+                  socket.emit('searching');
+                }
+              }
+              return;
+            }
+
+            if (!isSocketSearching(socket.id) || socket.searchAttempt !== attempt || !isQueuedSearchCurrent(partner)) {
+              // No match was delivered. Preserve both purchases if a socket
+              // left during the write.
+              if (purchaseKeys.length) await GenderMatch.releaseFulfillment(randomSessionId);
+              if (isSocketSearching(socket.id) && socket.searchAttempt === attempt) {
+                queueStranger(socket, userData);
+                socket.emit('searching');
+              }
+              if (isQueuedSearchCurrent(partner)) queueStranger(partnerSocket, partner.userData);
+              return;
+            }
+
+            socket.isSearching = false;
+            partnerSocket.isSearching = false;
+            pairs[socket.id] = partner.socketId;
             pairSessionIds[socket.id] = randomSessionId;
             pairSessionIds[partner.socketId] = randomSessionId;
 
@@ -1513,18 +1921,23 @@ io.on(
             ] =
               socket.id;
 
+            resetGenderMatch(socket, userData);
+            resetGenderMatch(partnerSocket, partner.userData);
+
             io.to(
               socket.id
             ).emit(
               'matched',
-              partner.userData
+              partner.userData,
+              { kind: 'human' }
             );
 
             io.to(
               partner.socketId
             ).emit(
               'matched',
-              userData
+              userData,
+              { kind: 'human' }
             );
 
             console.log(
@@ -1540,45 +1953,17 @@ io.on(
           // NO MATCH
           // =========================
 
-          if (
-            userData.gender ===
-            'Male'
-          ) {
-            maleQueue.push({
-              socketId:
-                socket.id,
-
-              userData,
-            });
-          }
-
-          else if (
-            userData.gender ===
-            'Female'
-          ) {
-            femaleQueue.push({
-              socketId:
-                socket.id,
-
-              userData,
-            });
-          }
-
-          else {
-            randomQueue.push({
-              socketId:
-                socket.id,
-
-              userData,
-            });
-          }
+          queueStranger(socket, userData);
 
           socket.emit(
             'searching'
           );
 
         } catch (error) {
-          socket.isSearching = false;
+          if (socket.searchAttempt === attempt) socket.isSearching = false;
+          if (secureWallet && socket.searchAttempt === attempt) {
+            socket.emit('wallet:search-error', error.status ? error.code : 'wallet_unavailable');
+          }
 
           console.error(
             'Find Stranger Error:',
@@ -1588,6 +1973,8 @@ io.on(
           socket.emit(
             'searching'
           );
+        } finally {
+          finishSearch?.();
         }
       }
     );
@@ -2688,8 +3075,17 @@ io.on(
 
     socket.on(
       'disconnect-partner',
-      () => {
+      (payload) => {
         socket.isSearching = false;
+        socket.walletEntryAttempt = undefined;
+        const closeWalletMatchId = payload?.walletMatchId ?? (socket.walletMatchEntered ? socket.walletMatchId : undefined);
+        if (secureWallet && typeof closeWalletMatchId === 'string') {
+          void secureWallet.genderMatch.close(socket.userId, closeWalletMatchId).catch((error) => {
+            console.error('Wallet match close failed:', error.name);
+          });
+        }
+        socket.walletMatchId = undefined;
+        socket.walletMatchEntered = false;
 
         const partnerId =
           pairs[socket.id];
@@ -2734,10 +3130,44 @@ io.on(
 
     socket.on(
       'send-friend-request',
-      async ({
-        fromUserId,
-        toUserId,
-      }) => {
+      async (payload, acknowledge) => {
+        const { fromUserId, toUserId, operationId } = payload ?? {};
+        if (paidFeaturePolicy.enforced) {
+          const respond = typeof acknowledge === 'function' ? acknowledge
+            : (result) => socket.emit('friend-request-result', result);
+          if (operationId == null) {
+            return respond({ success: false, code: UPGRADE_REQUIRED.error, message: UPGRADE_REQUIRED.message });
+          }
+          if (!secureWallet) {
+            return respond({ success: false, code: 'wallet_unavailable', message: walletFriendRequestMessages.wallet_unavailable });
+          }
+          if ((fromUserId !== undefined && fromUserId !== socket.userId) || !await verifyWalletSocket(socket)) {
+            return respond({ success: false, code: 'unauthorized', message: walletFriendRequestMessages.unauthorized });
+          }
+          let result;
+          try {
+            result = await secureWallet.friendRequests.send(socket.userId, toUserId, operationId, {
+              allowCreate: !paidFeaturePolicy.paused,
+            });
+          } catch (error) {
+            const code = error.status ? error.code : 'request_failed';
+            if (code === 'request_failed') console.error('Wallet friend request failed:', error.name);
+            return respond({
+              success: false, code,
+              message: walletFriendRequestMessages[code] ?? 'Could not send friend request. Please retry.',
+            });
+          }
+          respond({
+            success: true, message: 'Friend request sent.', requestId: result.requestId,
+            requestStatus: result.status, walletBalance: result.balance, walletVersion: result.walletVersion,
+            replayed: !result.created,
+          });
+          if (result.created) {
+            notifyWalletChanged(socket.userId);
+            void deliverWalletFriendNotices(io.sockets.sockets.get(onlineUsers[toUserId]));
+          }
+          return;
+        }
         try {
           if (
             !fromUserId ||
@@ -2925,37 +3355,7 @@ io.on(
             }
           );
 
-          const receiverSocketId =
-            onlineUsers[
-              toUserId
-            ];
-
-          if (
-            receiverSocketId
-          ) {
-            io.to(
-              receiverSocketId
-            ).emit(
-              'new-friend-request',
-              {
-                requestId:
-                  request._id.toString(),
-
-                fromUserId,
-
-                toUserId,
-
-                name:
-                  sender.name,
-
-                age:
-                  sender.age,
-
-                gender:
-                  sender.gender,
-              }
-            );
-          }
+          notifyNewFriendRequest(toUserId, fromUserId, request._id.toString(), sender);
 
           console.log(
             'Friend request sent:',
@@ -3261,10 +3661,12 @@ io.on(
             );
 
           if (blocked) {
-            request.status =
-              'rejected';
-
-            await request.save();
+            if (secureWallet) {
+              await secureWallet.friendRequests.resolve(requestId, socket.userId, 'rejected');
+            } else {
+              request.status = 'rejected';
+              await request.save();
+            }
 
             socket.emit(
               'friend-request-result',
@@ -3278,36 +3680,24 @@ io.on(
             return;
           }
 
-          request.status =
-            'accepted';
-
-          await request.save();
-
-          await User.updateOne(
-            {
-              userId:
-                request.fromUserId,
-            },
-            {
-              $addToSet: {
-                friends:
-                  request.toUserId,
-              },
+          if (secureWallet) {
+            const status = await secureWallet.friendRequests.resolve(requestId, socket.userId, 'accepted');
+            if (status === 'rejected') {
+              socket.emit('friend-request-result', { success: false, message: 'This user is blocked.' });
+              return;
             }
-          );
-
-          await User.updateOne(
-            {
-              userId:
-                request.toUserId,
-            },
-            {
-              $addToSet: {
-                friends:
-                  request.fromUserId,
-              },
-            }
-          );
+          } else {
+            request.status = 'accepted';
+            await request.save();
+            await User.updateOne(
+              { userId: request.fromUserId },
+              { $addToSet: { friends: request.toUserId } }
+            );
+            await User.updateOne(
+              { userId: request.toUserId },
+              { $addToSet: { friends: request.fromUserId } }
+            );
+          }
 
           notifyConversationChange([request.fromUserId, request.toUserId]);
 
@@ -3467,10 +3857,12 @@ io.on(
             return;
           }
 
-          request.status =
-            'rejected';
-
-          await request.save();
+          if (secureWallet) {
+            await secureWallet.friendRequests.resolve(requestId, socket.userId, 'rejected');
+          } else {
+            request.status = 'rejected';
+            await request.save();
+          }
 
           socket.emit(
             'friend-request-result',
@@ -4348,7 +4740,7 @@ blockedUsers: []
           ];
           delete pairSessionIds[partnerId];
           delete pairSessionIds[socket.id];
-          if (sessionId) void expireRandomSessionMedia(sessionId);
+          if (sessionId && sessionId !== socket.walletMatchId) void expireRandomSessionMedia(sessionId);
 
           io.to(
             partnerId
@@ -4386,15 +4778,69 @@ app.post('/internal/cleanup-media', async (req, res) => {
 // MONGODB
 // ==================================================
 
+const testWalletEnabled = walletTestEnabled(process.env);
+const hostedWallet = hostedWalletEnabled(process.env);
+const walletEnabled = testWalletEnabled || hostedWallet;
+const paidFeaturePolicy = createPaidFeaturePolicy(walletEnabled, process.env.QELUNO_WALLET_PAID_MODE);
+if (testWalletEnabled) assertWalletTestConnection(process.env.MONGODB_URI);
+if (hostedWallet) getFirebaseAuth();
+
 mongoose
   .connect(
-    process.env.MONGODB_URI
+    process.env.MONGODB_URI,
+    hostedWallet ? { dbName: HOSTED_WALLET_DATABASE } : undefined
   )
-  .then(() => {
+  .then(async () => {
     console.log(
       'MongoDB Connected'
     );
 
+    if (!hostedWallet) await protectHostedCutover(mongoose.connection.db, false);
+    await GenderMatch.initialize();
+    if (walletEnabled) {
+      const wallet = createWalletEngine({
+        client: mongoose.connection.getClient(),
+        db: mongoose.connection.db,
+        mode: hostedWallet ? 'hosted' : 'test',
+        lookupFirebaseUser: (uid) => getFirebaseAuth().getUser(uid),
+        eligibilityCutoff: process.env.QELUNO_WALLET_ELIGIBILITY_CUTOFF,
+        rewardOptions: {
+          ...(testWalletEnabled ? {
+            adUnitId: process.env.QELUNO_ADMOB_TEST_AD_UNIT_ID,
+            probe: process.env.QELUNO_ADMOB_TEST_PROBE,
+          } : {}),
+          onCredited: (uid) => {
+            for (const socket of io.sockets.sockets.values()) {
+              if (socket.userId === uid) socket.emit('wallet:reward-credited');
+            }
+          },
+        },
+      });
+      await wallet.initializeIndexes();
+      await wallet.genderMatch.initializeIndexes();
+      await wallet.friendRequests.initializeIndexes();
+      await wallet.rewards.initializeIndexes();
+      if (hostedWallet) await protectHostedCutover(mongoose.connection.db, true);
+      secureWallet = wallet;
+      setInterval(() => {
+        for (const socketId of Object.values(onlineUsers)) {
+          void deliverWalletFriendNotices(io.sockets.sockets.get(socketId));
+        }
+      }, 15000).unref();
+      if (testWalletEnabled) {
+        mountAdMobCallback(app, wallet.rewards);
+        const retryRewards = () => void wallet.rewards.drain().catch((error) => {
+          console.error('Reward inbox retry failed:', error.name);
+        });
+        retryRewards();
+        setInterval(retryRewards, 15000).unref();
+      }
+      mountWalletRoutes(app, {
+        wallet,
+        verifyToken: (token) => getFirebaseAuth().verifyIdToken(token, true),
+        initializeBlocked: paidFeaturePolicy.paused ? PAID_FEATURES_PAUSED : undefined,
+      });
+    }
     void runMediaCleanup();
     setInterval(runMediaCleanup, MEDIA_CLEANUP_INTERVAL_MS).unref();
     setInterval(renewActiveRandomMediaLeases, RANDOM_MEDIA_LEASE_RENEW_INTERVAL_MS).unref();
@@ -4402,7 +4848,7 @@ mongoose
 
     server.listen(
       PORT,
-      '0.0.0.0',
+      testWalletEnabled ? '127.0.0.1' : '0.0.0.0',
       () => {
         console.log(
           `Socket.IO Running On Port ${PORT}`
@@ -4411,10 +4857,12 @@ mongoose
     );
   })
   .catch(
-    (error) => {
+    async (error) => {
       console.error(
         'MongoDB Connection Error:',
         error
       );
+      process.exitCode = 1;
+      await mongoose.disconnect?.();
     }
   );
