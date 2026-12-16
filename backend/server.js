@@ -1330,10 +1330,10 @@ io.on(
       return { released: true };
     }));
 
-    socket.on('wallet:reward-start', walletAction(async ({ placement, gateId }) => {
+    socket.on('wallet:reward-start', walletAction(async ({ placement, gateId, requestedUnit }) => {
       if (paidFeaturePolicy.paused) return PAID_FEATURES_PAUSED;
       await secureWallet.initializeWallet(socket.userId);
-      return secureWallet.rewards.start(socket.userId, placement, gateId);
+      return secureWallet.rewards.start(socket.userId, placement, gateId, requestedUnit);
     }));
 
     socket.on('wallet:reward-status', walletAction(async ({ placement, gateId, attemptId }) => {
@@ -4805,6 +4805,7 @@ mongoose
         lookupFirebaseUser: (uid) => getFirebaseAuth().getUser(uid),
         eligibilityCutoff: process.env.QELUNO_WALLET_ELIGIBILITY_CUTOFF,
         rewardOptions: {
+          ...(hostedWallet ? { adUnitId: process.env.QELUNO_ADMOB_REWARDED_UNIT_ID || undefined } : {}),
           ...(testWalletEnabled ? {
             adUnitId: process.env.QELUNO_ADMOB_TEST_AD_UNIT_ID,
             probe: process.env.QELUNO_ADMOB_TEST_PROBE,
@@ -4827,7 +4828,7 @@ mongoose
           void deliverWalletFriendNotices(io.sockets.sockets.get(socketId));
         }
       }, 15000).unref();
-      if (testWalletEnabled) {
+      if (testWalletEnabled || (hostedWallet && process.env.QELUNO_ADMOB_REWARDED_UNIT_ID)) {
         mountAdMobCallback(app, wallet.rewards);
         const retryRewards = () => void wallet.rewards.drain().catch((error) => {
           console.error('Reward inbox retry failed:', error.name);

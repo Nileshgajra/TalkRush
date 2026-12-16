@@ -2,6 +2,8 @@ const { randomBytes } = require('node:crypto');
 const { RewardCallbackError, createAdMobVerifier, createAdMobProbeVerifier } = require('./admob-ssv');
 
 const DEMO_UNIT = 'ca-app-pub-3940256099942544/5224354917';
+const QELUNO_UNIT = 'ca-app-pub-6592726204956042/9182662547';
+const URL_CHECK = 'probe-qeluno-admob-url-check-v1';
 const WATCH_MS = 30 * 60 * 1000;
 const CALLBACK_MS = 7 * 24 * 60 * 60 * 1000;
 const ATTEMPT_WINDOW_MS = 60 * 60 * 1000;
@@ -11,9 +13,13 @@ const writeMajority = { writeConcern: { w: 'majority' } };
 const gatePattern = /^[A-Za-z0-9_-]{1,100}$/;
 
 function createWalletRewards({ db, transaction, changeBalance, WalletError,
-  adUnitId = DEMO_UNIT, probe, now = Date.now, onCredited = () => {}, demoOnly = false }) {
+  adUnitId = DEMO_UNIT, hosted = false, probe, now = Date.now, onCredited = () => {}, demoOnly = false }) {
+  if (hosted && !demoOnly) {
+    if (adUnitId !== QELUNO_UNIT || probe) throw new Error('Unexpected hosted reward configuration');
+    probe = URL_CHECK;
+  }
   if (demoOnly && (adUnitId !== DEMO_UNIT || probe)) throw new Error('Hosted rewards currently allow demo playback only');
-  if (!/^ca-app-pub-\d{16}\/\d{10}$/.test(adUnitId)) throw new Error('Invalid test rewarded ad unit');
+  if (!/^ca-app-pub-\d{16}\/\d{10}$/.test(adUnitId)) throw new Error('Invalid rewarded ad unit');
   if (probe && !/^probe-[A-Za-z0-9_-]{24,100}$/.test(probe)) throw new Error('Invalid test SSV probe');
   const unit = adUnitId.split('/')[1];
   const attempts = db.collection('wallet_reward_attempts');
@@ -45,14 +51,14 @@ function createWalletRewards({ db, transaction, changeBalance, WalletError,
     }
   }
 
-  async function start(uid, placement, gateId) {
+  async function start(uid, placement, gateId, requestedUnit) {
     if (!(placement === 'home' && gateId === undefined) &&
         !(placement === 'skip' && typeof gateId === 'string' && gatePattern.test(gateId))) {
       throw new WalletError('invalid_reward_placement', 400);
     }
     const wallet = await wallets.findOne({ _id: uid, status: 'active' }, majority);
     if (!wallet) throw new WalletError('wallet_unavailable', 409);
-    if (demoOnly) return { adUnitId: DEMO_UNIT, userId: uid, demoOnly: true };
+    if (demoOnly || (hosted && requestedUnit !== adUnitId)) return { adUnitId: DEMO_UNIT, userId: uid, demoOnly: true };
     const createdAt = new Date(now());
     await countAttempt(uid, createdAt);
     const attemptId = randomBytes(32).toString('base64url');
@@ -86,11 +92,13 @@ function createWalletRewards({ db, transaction, changeBalance, WalletError,
     const uid = parameters.get('user_id');
     const id = parameters.get('transaction_id');
     const timestamp = parameters.get('timestamp');
-    const rewardedAt = Number(timestamp);
+    // Google documents milliseconds but also shows 16-digit microsecond examples.
+    const rewardedAt = timestamp?.length === 16 ? Math.floor(Number(timestamp) / 1000) : Number(timestamp);
+    if (hosted && attemptId === URL_CHECK) return null;
     if (adUnit !== unit && adUnit !== adUnitId) throw new RewardCallbackError('wrong_ad_unit', 403);
     if (probe && attemptId === probe) return null;
     if (parameters.get('reward_amount') !== '1' || parameters.get('reward_item') !== 'coin' ||
-        !/^[A-Za-z0-9_-]{1,128}$/.test(id ?? '') || !/^\d{13}$/.test(timestamp ?? '') ||
+        !/^[A-Za-z0-9_-]{1,128}$/.test(id ?? '') || !/^\d{13}(?:\d{3})?$/.test(timestamp ?? '') ||
         !/^[A-Za-z0-9_-]{43}$/.test(attemptId ?? '') || !uid || uid.length > 128) {
       throw new RewardCallbackError('invalid_reward', 400);
     }
@@ -171,6 +179,7 @@ function mountAdMobCallback(app, rewards, verify = createAdMobVerifier(),
         if (!verifyProbe || error.code !== 'invalid_signature') throw error;
         parameters = await verifyProbe(req.originalUrl);
         if (!rewards.isProbe(parameters)) throw error;
+        return res.sendStatus(200); // Test keys never enter the credit path.
       }
       const transactionId = await rewards.enqueue(parameters);
       // MongoDB has accepted the callback with majority write concern. If the

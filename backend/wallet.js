@@ -241,7 +241,8 @@ function createWalletEngine({ client, db, lookupFirebaseUser, eligibilityCutoff,
     genderMatch,
     friendRequests: createSecureFriendRequests({ db, transaction, changeBalance, WalletError }),
     rewards: createWalletRewards({
-      ...rewardOptions, db, transaction, changeBalance, WalletError, demoOnly: hosted,
+      ...rewardOptions, db, transaction, changeBalance, WalletError,
+      hosted, demoOnly: hosted && !rewardOptions?.adUnitId,
     }),
     // Internal methods for future integrations. The HTTP API cannot call them.
     credit: (uid, operation) => apply(uid, operation, 'internal_credit'),
