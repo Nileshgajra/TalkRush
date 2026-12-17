@@ -1,4 +1,4 @@
-const { randomBytes } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const { RewardCallbackError, createAdMobVerifier, createAdMobProbeVerifier } = require('./admob-ssv');
 
 const DEMO_UNIT = 'ca-app-pub-3940256099942544/5224354917';
@@ -85,7 +85,7 @@ function createWalletRewards({ db, transaction, changeBalance, WalletError,
     return { verified: Boolean(reward) };
   }
 
-  async function enqueue(parameters) {
+  async function enqueue(parameters, diagnostic = {}) {
     if (demoOnly) throw new RewardCallbackError('reward_verification_disabled', 403);
     const adUnit = parameters.get('ad_unit');
     const attemptId = parameters.get('custom_data');
@@ -111,6 +111,7 @@ function createWalletRewards({ db, transaction, changeBalance, WalletError,
     }
 
     const attempt = await attempts.findOne({ _id: attemptId, uid, unit }, majority);
+    diagnostic.attemptMatch = Boolean(attempt);
     if (!attempt || rewardedAt < +attempt.createdAt - 5000 || rewardedAt > +attempt.watchUntil ||
         rewardedAt > now() + 60000 || now() > rewardedAt + CALLBACK_MS) {
       throw new RewardCallbackError('invalid_reward_attempt', 403);
@@ -129,7 +130,7 @@ function createWalletRewards({ db, transaction, changeBalance, WalletError,
     return id;
   }
 
-  async function credit(id) {
+  async function credit(id, diagnostic = {}) {
     if (demoOnly) throw new RewardCallbackError('reward_verification_disabled', 403);
     const uid = await transaction(async (session) => {
       const entry = await rewards.findOneAndUpdate(
@@ -144,6 +145,7 @@ function createWalletRewards({ db, transaction, changeBalance, WalletError,
       return entry.uid;
     });
     if (uid) onCredited(uid);
+    diagnostic.credited = Boolean(uid);
   }
 
   async function drain() {
@@ -168,26 +170,75 @@ function createWalletRewards({ db, transaction, changeBalance, WalletError,
   };
 }
 
+// Log only classifications and a one-way attempt reference, never the URL,
+// signature, transaction ID, Firebase UID or raw custom data.
+function describeSignedFields(parameters) {
+  const item = parameters.get('reward_item');
+  const attempt = parameters.get('custom_data');
+  const uid = parameters.get('user_id');
+  return {
+    item: !item ? 'missing' : item === 'coin' ? 'exact' :
+      item.toLowerCase() === 'coin' ? 'case_mismatch' : 'other',
+    amountOne: parameters.get('reward_amount') === '1',
+    unitPresent: Boolean(parameters.get('ad_unit')),
+    userFormat: Boolean(uid && uid.length <= 128),
+    transactionFormat: /^[A-Za-z0-9_-]{1,128}$/.test(parameters.get('transaction_id') ?? ''),
+    timestampFormat: /^\d{13}(?:\d{3})?$/.test(parameters.get('timestamp') ?? ''),
+    attemptRef: /^[A-Za-z0-9_-]{43}$/.test(attempt ?? '')
+      ? createHash('sha256').update(attempt).digest('hex').slice(0, 12) : 'missing_or_invalid',
+  };
+}
+
 function mountAdMobCallback(app, rewards, verify = createAdMobVerifier(),
-  verifyProbe = rewards.probeEnabled ? createAdMobProbeVerifier() : undefined) {
+  verifyProbe = rewards.probeEnabled ? createAdMobProbeVerifier() : undefined,
+  log = console.info) {
   app.get('/wallet/v1/admob/ssv', async (req, res) => {
+    const diagnostic = { event: 'admob_ssv', request: randomBytes(8).toString('hex') };
+    const report = (outcome, status) => {
+      try { log(JSON.stringify({ ...diagnostic, outcome, status })); }
+      catch { /* Logging must never affect the callback response. */ }
+    };
+    report('received');
+    diagnostic.stage = 'production_signature';
     try {
       let parameters;
       try {
         parameters = await verify(req.originalUrl);
+        diagnostic.signedBy = 'production';
       } catch (error) {
         if (!verifyProbe || error.code !== 'invalid_signature') throw error;
+        diagnostic.stage = 'test_signature';
         parameters = await verifyProbe(req.originalUrl);
+        diagnostic.signedBy = 'test';
+        Object.assign(diagnostic, describeSignedFields(parameters));
+        diagnostic.stage = 'probe_only';
         if (!rewards.isProbe(parameters)) throw error;
+        report('probe', 200);
         return res.sendStatus(200); // Test keys never enter the credit path.
       }
-      const transactionId = await rewards.enqueue(parameters);
+      diagnostic.stage = 'validation_and_inbox';
+      Object.assign(diagnostic, describeSignedFields(parameters));
+      const transactionId = await rewards.enqueue(parameters, diagnostic);
       // MongoDB has accepted the callback with majority write concern. If the
       // wallet transaction fails, the durable inbox will retry it.
-      if (transactionId) await rewards.credit(transactionId).catch(() => {});
+      if (transactionId) {
+        diagnostic.stage = 'wallet';
+        try {
+          await rewards.credit(transactionId, diagnostic);
+          report(diagnostic.credited ? 'credited' : 'already_processed', 200);
+        } catch {
+          report('inbox_saved_credit_error', 200);
+        }
+      } else {
+        report('probe', 200);
+      }
       res.sendStatus(200);
     } catch (error) {
-      res.sendStatus(error instanceof RewardCallbackError ? error.status : 503);
+      const status = error instanceof RewardCallbackError ? error.status : 503;
+      diagnostic.reason = diagnostic.stage === 'probe_only' ? 'test_key_non_probe' :
+        error instanceof RewardCallbackError ? error.code : 'internal_error';
+      report('rejected', status);
+      res.sendStatus(status);
     }
   });
 }
