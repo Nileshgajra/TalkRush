@@ -224,9 +224,9 @@ test('verified rewards, duplicates, delayed delivery, rollback and restart on a 
   assert.equal(logs.at(-1).reason, 'wrong_ad_unit');
   assert.equal((await request(callback(home, 'bad-amount', { reward_amount: '5' }))).status, 400);
   assert.equal(logs.at(-1).amountOne, false);
-  for (const reward_item of ['Coin', 'COIN']) {
-    assert.equal((await request(callback(home, 'case', { reward_item }))).status, 400);
-    assert.equal(logs.at(-1).item, 'case_mismatch');
+  for (const reward_item of ['', 'coins', 'Coin ', ' coin', 'token']) {
+    assert.equal((await request(callback(home, 'bad-item', { reward_item }))).status, 400);
+    assert.equal(logs.at(-1).reason, 'invalid_reward');
   }
   for (const [field, diagnostic] of [['transaction_id', 'transactionFormat'], ['user_id', 'userFormat'],
     ['timestamp', 'timestampFormat'], ['custom_data', 'attemptRef']]) {
@@ -296,22 +296,30 @@ test('hosted units require client opt-in, signed URL probes never pay, both plac
   await wallet.initializeIndexes();
   await wallet.rewards.initializeIndexes();
   await db.collection('coin_wallets').insertOne({ _id: uid, balance: 0, status: 'active', version: 1 });
-  const request = await openCallback(t, wallet.rewards, verify);
+  const logs = [];
+  const request = await openCallback(t, wallet.rewards, verify, line => logs.push(JSON.parse(line)));
   const probe = signedUrl({ custom_data: 'probe-qeluno-admob-url-check-v1', ad_unit: 'sample' });
   assert.equal((await request(probe)).status, 200);
   assert.equal((await request(probe.replace('sample', 'invalid'))).status, 403);
   assert.equal((await wallet.rewards.start(uid, 'home')).demoOnly, true);
   assert.equal((await wallet.getWallet(uid)).balance, 0);
-  for (const placement of ['home', 'skip']) {
+  const cases = [['home', 'Coin'], ['skip', 'COIN'], ['home', 'cOiN'], ['skip', 'coin']];
+  for (const [placement, reward_item] of cases) {
     const gate = placement === 'skip' ? 'four-skips' : undefined;
     const attempt = await wallet.rewards.start(uid, placement, gate, adUnitId);
     assert.equal(attempt.adUnitId, adUnitId);
     const url = signedUrl({ ad_unit: '9182662547', custom_data: attempt.attemptId,
-      user_id: uid, reward_amount: 1, reward_item: 'coin', timestamp: Date.now() * 1000, transaction_id: randomUUID() });
+      user_id: uid, reward_amount: 1, reward_item, timestamp: Date.now() * 1000, transaction_id: randomUUID() });
+    const alteredItem = reward_item === 'coin' ? 'Coin' : 'coin';
+    const tampered = url.replace('reward_item=' + reward_item, 'reward_item=' + alteredItem);
+    assert.equal((await request(tampered)).status, 403);
     assert.equal((await request(url)).status, 200);
+    assert.equal(logs.at(-1).item, reward_item === 'coin' ? 'exact' : 'case_variant');
+    assert.equal(logs.at(-1).outcome, 'credited');
     assert.equal((await request(url)).status, 200);
+    assert.equal(logs.at(-1).outcome, 'already_processed');
     assert.equal((await wallet.rewards.status(uid, placement, gate, attempt.attemptId)).verified, true);
   }
-  assert.equal((await wallet.getWallet(uid)).balance, 2);
-  assert.equal(await db.collection('coin_ledger').countDocuments({ uid }), 2);
+  assert.equal((await wallet.getWallet(uid)).balance, cases.length);
+  assert.equal(await db.collection('coin_ledger').countDocuments({ uid, delta: 1 }), cases.length);
 });

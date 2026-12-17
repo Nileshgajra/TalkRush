@@ -97,7 +97,7 @@ function createWalletRewards({ db, transaction, changeBalance, WalletError,
     if (hosted && attemptId === URL_CHECK) return null;
     if (adUnit !== unit && adUnit !== adUnitId) throw new RewardCallbackError('wrong_ad_unit', 403);
     if (probe && attemptId === probe) return null;
-    if (parameters.get('reward_amount') !== '1' || parameters.get('reward_item') !== 'coin' ||
+    if (parameters.get('reward_amount') !== '1' || parameters.get('reward_item')?.toLowerCase() !== 'coin' ||
         !/^[A-Za-z0-9_-]{1,128}$/.test(id ?? '') || !/^\d{13}(?:\d{3})?$/.test(timestamp ?? '') ||
         !/^[A-Za-z0-9_-]{43}$/.test(attemptId ?? '') || !uid || uid.length > 128) {
       throw new RewardCallbackError('invalid_reward', 400);
@@ -178,7 +178,7 @@ function describeSignedFields(parameters) {
   const uid = parameters.get('user_id');
   return {
     item: !item ? 'missing' : item === 'coin' ? 'exact' :
-      item.toLowerCase() === 'coin' ? 'case_mismatch' : 'other',
+      item.toLowerCase() === 'coin' ? 'case_variant' : 'other',
     amountOne: parameters.get('reward_amount') === '1',
     unitPresent: Boolean(parameters.get('ad_unit')),
     userFormat: Boolean(uid && uid.length <= 128),
