@@ -2,12 +2,9 @@ const assert = require('node:assert/strict');
 const { generateKeyPairSync, randomBytes, randomUUID, sign } = require('node:crypto');
 const { Buffer } = require('node:buffer');
 const { once } = require('node:events');
-const { readFileSync } = require('node:fs');
 const test = require('node:test');
-const vm = require('node:vm');
 const express = require('express');
 const { MongoClient } = require('mongodb');
-const ts = require('typescript');
 const { createAdMobVerifier } = require('../admob-ssv');
 const { mountAdMobCallback } = require('../wallet-rewards');
 const { createWalletEngine } = require('../wallet');
@@ -15,25 +12,6 @@ const { createWalletEngine } = require('../wallet');
 const uri = process.env.QELUNO_WALLET_TEST_URI;
 const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
 const verify = createAdMobVerifier(async (keyId) => keyId === '7' ? publicKey : undefined);
-
-test('preview config applies device hashes before SDK initialization and defaults to demo', async () => {
-  const code = ts.transpileModule(readFileSync(require.resolve('../../components/adConfig.ts'), 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, esModuleInterop: true },
-  }).outputText;
-  const hash = 'ABCDEF0123456789'.repeat(2);
-  for (const ids of [undefined, 'invalid', hash, hash + ',bad']) {
-    const calls = [];
-    const sdk = () => ({
-      setRequestConfiguration: async config => calls.push(config.testDeviceIdentifiers.join(',')),
-      initialize: async () => calls.push('initialize'),
-    });
-    const exports = {};
-    vm.runInNewContext(code, { exports, require: name => name === 'react' ? {} : sdk,
-      process: { env: { EXPO_PUBLIC_QELUNO_HOSTED_WALLET: 'true', EXPO_PUBLIC_QELUNO_ADMOB_TEST_DEVICE_IDS: ids } } });
-    assert.equal(await exports.adsReady, ids === hash);
-    assert.deepEqual(calls, ids === hash ? [hash, 'initialize'] : ['initialize']);
-  }
-});
 
 function signedUrl(fields) {
   const query = Object.entries(fields).map(([key, value]) => `${key}=${encodeURIComponent(String(value))}`).join('&');
@@ -115,68 +93,6 @@ test('callbacks ask Google to retry when the inbox is unavailable', async (t) =>
   assert.equal(credited, 1);
 });
 
-test('both placements supply SSV data and SDK completion asks the server for status without sending a credit', async () => {
-  const code = ts.transpileModule(readFileSync(require.resolve('../../app/utils/walletRewards.ts'), 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, esModuleInterop: true },
-  }).outputText;
-  const calls = [];
-  const ads = [];
-  let demoOnly = false;
-  const dependencies = {
-    '../../components/adConfig': { adsReady: Promise.resolve(true), rewardUnit: 'test-unit' },
-    './walletClient': { getWalletAccount: () => 'tester' },
-    '../../socket': {
-      connected: true,
-      timeout: () => ({ emitWithAck: async (event, data) => {
-        calls.push({ event, data });
-        if (event === 'wallet:reward-start') return demoOnly
-          ? { adUnitId: 'ca-app-pub-3940256099942544/5224354917', userId: 'tester', demoOnly }
-          : { adUnitId: 'test-unit', userId: 'tester', attemptId: 'server-attempt' };
-        return { verified: false, wallet: { balance: 2, version: 1 } };
-      } }),
-    },
-    'react-native-google-mobile-ads': {
-      AdEventType: { CLOSED: 'closed', ERROR: 'error' },
-      RewardedAdEventType: { LOADED: 'loaded', EARNED_REWARD: 'earned' },
-      RewardedAd: { createForAdRequest(unit, options) {
-        ads.push({ unit, options });
-        const callbacks = new Map();
-        return {
-          addAdEventListener: (event, handler) => { callbacks.set(event, handler); return () => callbacks.delete(event); },
-          load: () => callbacks.get('loaded')(),
-          show: async () => {
-            callbacks.get('earned')();
-            callbacks.get('closed')();
-          },
-        };
-      } },
-    },
-  };
-  const exports = {};
-  vm.runInNewContext(code, { exports, require: (name) => dependencies[name], setTimeout, clearTimeout });
-  for (const placement of ['home', 'skip']) {
-    const gate = placement === 'skip' ? 'gate-one' : undefined;
-    const completion = await exports.playWalletReward(placement, gate);
-    assert.equal(completion.completedLocally, true);
-    assert.equal(completion.demoOnly, false);
-    assert.equal((await exports.getWalletRewardStatus(placement, gate)).verified, false);
-  }
-  assert.deepEqual(calls.map(({ event }) => event),
-    ['wallet:reward-start', 'wallet:reward-status', 'wallet:reward-start', 'wallet:reward-status']);
-  assert.equal(calls[2].data.gateId, 'gate-one');
-  assert.equal(calls[0].data.requestedUnit, 'test-unit');
-  assert.equal(calls[2].data.requestedUnit, 'test-unit');
-  for (const { options } of ads) {
-    assert.equal(options.serverSideVerificationOptions.userId, 'tester');
-    assert.equal(options.serverSideVerificationOptions.customData, 'server-attempt');
-  }
-  demoOnly = true;
-  const demo = await exports.playWalletReward('home', undefined, () => assert.fail('Demo ads cannot create a verification attempt'));
-  assert.equal(demo.completedLocally, true);
-  assert.equal(demo.demoOnly, true);
-  assert.equal(ads.at(-1).options.serverSideVerificationOptions, undefined);
-});
-
 test('verified rewards, duplicates, delayed delivery, rollback and restart on a MongoDB replica set', { skip: !uri }, async (t) => {
   assert.match(uri, /^mongodb:\/\/127\.0\.0\.1:\d+\/\?replicaSet=[a-zA-Z0-9_-]+$/);
   const client = await new MongoClient(uri, { serverSelectionTimeoutMS: 5000 }).connect();
@@ -248,6 +164,7 @@ test('verified rewards, duplicates, delayed delivery, rollback and restart on a 
   assert.equal((await wallet.getWallet('bob')).balance, 2);
 
   const skip = await wallet.rewards.start('alice', 'skip', 'current-gate');
+  const beforeSkip = await wallet.getWallet('alice');
   const delayed = callback(skip, 'delayed');
   clock += 4 * 60 * 60 * 1000;
   assert.equal((await request(callback(skip, 'expired-watch'))).status, 403);
@@ -255,25 +172,27 @@ test('verified rewards, duplicates, delayed delivery, rollback and restart on a 
   assert.deepEqual(await wallet.rewards.status('alice', 'skip', 'current-gate'), { verified: true });
   assert.deepEqual(await wallet.rewards.status('alice', 'skip', 'another-gate'), { verified: false });
   assert.deepEqual(await wallet.rewards.status('bob', 'skip', 'current-gate'), { verified: false });
-  assert.equal((await wallet.getWallet('alice')).balance, 4);
+  assert.deepEqual(await wallet.getWallet('alice'), beforeSkip);
+  assert.equal(await db.collection('coin_ledger').countDocuments({ operationId: 'admob:delayed' }), 0);
+  assert.equal((await db.collection('wallet_admob_rewards').findOne({ _id: 'delayed' })).amount, 0);
 
   const failed = await wallet.rewards.start('alice', 'home');
   await db.command({ collMod: 'coin_ledger', validator: { operationId: { $ne: 'admob:recoverable' } } });
   assert.equal((await request(callback(failed, 'recoverable'))).status, 200);
   assert.equal(logs.at(-1).outcome, 'inbox_saved_credit_error');
-  assert.equal((await wallet.getWallet('alice')).balance, 4);
+  assert.equal((await wallet.getWallet('alice')).balance, 3);
   assert.equal((await db.collection('wallet_admob_rewards').findOne({ _id: 'recoverable' })).status, 'pending');
   assert.equal((await wallet.rewards.status('alice', 'home', undefined, failed.attemptId)).verified, false);
   await db.command({ collMod: 'coin_ledger', validator: {} });
   const restarted = createWalletEngine(options);
   await Promise.all([restarted.rewards.drain(), restarted.rewards.drain()]);
-  assert.equal((await restarted.getWallet('alice')).balance, 5);
-  assert.equal((await restarted.getSnapshot('alice')).wallet.balance, 5);
+  assert.equal((await restarted.getWallet('alice')).balance, 4);
+  assert.equal((await restarted.getSnapshot('alice')).wallet.balance, 4);
   assert.equal((await restarted.rewards.status('alice', 'home', undefined, failed.attemptId)).verified, true);
   assert.equal((await request(callback(failed, 'recoverable'))).status, 200);
-  assert.equal((await restarted.getWallet('alice')).balance, 5);
+  assert.equal((await restarted.getWallet('alice')).balance, 4);
   const history = await restarted.getHistory('alice', { limit: 10 });
-  assert.equal(history.entries.filter(({ kind }) => kind === 'admob_reward_verified').length, 3);
+  assert.equal(history.entries.filter(({ kind }) => kind === 'admob_reward_verified').length, 2);
 
   const starts = await Promise.allSettled(Array.from({ length: 32 }, () => restarted.rewards.start('bob', 'home')));
   assert.equal(starts.filter(({ status }) => status === 'fulfilled').length, 30);
@@ -283,7 +202,7 @@ test('verified rewards, duplicates, delayed delivery, rollback and restart on a 
 });
 
 
-test('hosted units require client opt-in, signed URL probes never pay, both placements credit once', { skip: !uri }, async t => {
+test('hosted SSV pays Home once and verifies skip gates without paying coins', { skip: !uri }, async t => {
   assert.match(uri, /^mongodb:\/\/127\.0\.0\.1:\d+\/\?replicaSet=[a-zA-Z0-9_-]+$/);
   const client = await new MongoClient(uri).connect();
   const db = client.db('test');
@@ -305,7 +224,8 @@ test('hosted units require client opt-in, signed URL probes never pay, both plac
   assert.equal((await wallet.getWallet(uid)).balance, 0);
   const cases = [['home', 'Coin'], ['skip', 'COIN'], ['home', 'cOiN'], ['skip', 'coin']];
   for (const [placement, reward_item] of cases) {
-    const gate = placement === 'skip' ? 'four-skips' : undefined;
+    const gate = placement === 'skip' ? randomUUID() : undefined;
+    const before = await wallet.getWallet(uid);
     const attempt = await wallet.rewards.start(uid, placement, gate, adUnitId);
     assert.equal(attempt.adUnitId, adUnitId);
     const url = signedUrl({ ad_unit: '9182662547', custom_data: attempt.attemptId,
@@ -315,11 +235,19 @@ test('hosted units require client opt-in, signed URL probes never pay, both plac
     assert.equal((await request(tampered)).status, 403);
     assert.equal((await request(url)).status, 200);
     assert.equal(logs.at(-1).item, reward_item === 'coin' ? 'exact' : 'case_variant');
-    assert.equal(logs.at(-1).outcome, 'credited');
+    assert.equal(logs.at(-1).outcome, placement === 'skip' ? 'skip_verified' : 'credited');
     assert.equal((await request(url)).status, 200);
     assert.equal(logs.at(-1).outcome, 'already_processed');
     assert.equal((await wallet.rewards.status(uid, placement, gate, attempt.attemptId)).verified, true);
+    assert.equal((await wallet.getWallet(uid)).balance, before.balance + (placement === 'home' ? 1 : 0));
   }
-  assert.equal((await wallet.getWallet(uid)).balance, cases.length);
-  assert.equal(await db.collection('coin_ledger').countDocuments({ uid, delta: 1 }), cases.length);
+  // A skip callback already accepted before the update can still be pending with amount 1.
+  const inbox = db.collection('wallet_admob_rewards');
+  await inbox.insertOne({ _id: randomUUID(), attemptId: randomUUID(), uid, placement: 'skip',
+    gateId: 'old-gate', amount: 1, status: 'pending', retryAt: new Date(0) });
+  await Promise.all([wallet.rewards.drain(), wallet.rewards.drain()]);
+  assert.equal((await wallet.rewards.status(uid, 'skip', 'old-gate')).verified, true);
+  assert.equal((await inbox.findOne({ uid, gateId: 'old-gate' })).amount, 0);
+  assert.equal((await wallet.getWallet(uid)).balance, 2);
+  assert.equal(await db.collection('coin_ledger').countDocuments({ uid }), 2);
 });

@@ -41,12 +41,6 @@ const UserSchema = new mongoose.Schema(
       },
     ],
 
-    blockedUsers: [
-  {
-    type: String,
-     },
-    ],
-
     // =========================
     // FRIEND REQUESTS
     // =========================

@@ -51,6 +51,8 @@ let secureWallet;
 
 const pairs = {};
 const pairSessionIds = {};
+const interruptedChats = new Map();
+const RECONNECT_GRACE_MS = 45000;
 
 // =========================
 // ONLINE USERS
@@ -135,7 +137,7 @@ function getFirebaseMessaging() {
   } catch (error) {
     console.error(
       'Firebase Messaging initialization error:',
-      error
+      error?.name || 'Error'
     );
 
     return null;
@@ -165,7 +167,7 @@ io.use(async (socket, next) => {
     socket.userId = decodedToken.uid;
     return next();
   } catch (error) {
-    console.error('Socket authentication failed:', error.message);
+    console.error('Socket authentication failed:', error?.name || 'Error');
     return next(new Error('Authentication failed'));
   }
 });
@@ -215,6 +217,56 @@ function isSocketSearching(socketId) {
     queuedSocket.isSearching &&
     !pairs[socketId]
   );
+}
+
+// Keep the session identity during a transport interruption, but remove both
+// message routes immediately. Only the original authenticated users can resume.
+function interruptChat(socket) {
+  const sessionId = pairSessionIds[socket.id];
+  const peer = io.sockets.sockets.get(pairs[socket.id]);
+  if (!sessionId || !peer) return;
+  for (const id of [socket.id, peer.id]) {
+    delete pairs[id];
+    delete pairSessionIds[id];
+  }
+  const chat = {
+    members: new Map([[socket.userId, null], [peer.userId, peer.id]]),
+    wallet: socket.walletMatchId === sessionId,
+    entered: socket.walletMatchEntered && peer.walletMatchEntered,
+  };
+  socket.walletEntryAttempt = undefined;
+  socket.walletMatchId = undefined;
+  socket.walletMatchEntered = false;
+  interruptedChats.set(sessionId, chat);
+  peer.interruptedChatId = sessionId;
+  peer.emit('disconnected', { sessionId, temporary: true });
+  chat.timer = setTimeout(() => finishInterruption(sessionId, false), RECONNECT_GRACE_MS);
+  chat.timer.unref();
+}
+
+function finishInterruption(sessionId, restored) {
+  const chat = interruptedChats.get(sessionId);
+  if (!chat) return;
+  clearTimeout(chat.timer);
+  interruptedChats.delete(sessionId);
+  for (const id of chat.members.values()) {
+    const member = io.sockets.sockets.get(id);
+    if (member?.interruptedChatId !== sessionId) continue;
+    member.interruptedChatId = undefined;
+    if (!restored) {
+      member.walletEntryAttempt = undefined;
+      member.walletMatchId = undefined;
+      member.walletMatchEntered = false;
+      member.emit('disconnected', { sessionId });
+    }
+  }
+  if (!restored) {
+    if (chat.wallet && chat.entered) {
+      void secureWallet.genderMatch.close(chat.members.keys().next().value, sessionId)
+        .catch(error => console.error('Wallet match close failed:', error.name));
+    }
+    if (!chat.wallet || chat.entered) void expireRandomSessionMedia(sessionId);
+  }
 }
 
 function removeFromPair(socketId) {
@@ -296,7 +348,7 @@ async function expireRandomSessionMedia(sessionId) {
     );
     await cleanupExpiredPendingUploads();
   } catch (error) {
-    console.error('Random chat media cleanup failed:', sessionId, error);
+    console.error('Random chat media cleanup failed:', error?.name || 'Error');
   }
 }
 
@@ -404,7 +456,7 @@ async function renewActiveRandomMediaLeases() {
       { $set: { randomSessionExpiresAt: new Date(Date.now() + RANDOM_MEDIA_LEASE_MS) } }
     );
   } catch (error) {
-    console.error('Random media lease renewal failed:', error?.message || error);
+    console.error('Random media lease renewal failed:', error?.name || 'Error');
   }
 }
 
@@ -414,7 +466,7 @@ async function runMediaCleanup() {
     await cleanupEndedRandomMedia();
     await cleanupExpiredPendingUploads();
   } catch (error) {
-    console.error('Scheduled media cleanup failed:', error);
+    console.error('Scheduled media cleanup failed:', error?.name || 'Error');
   }
 }
 
@@ -423,7 +475,7 @@ async function cleanupTransientMedia() {
     await cleanupEndedRandomMedia();
     await cleanupExpiredPendingUploads();
   } catch (error) {
-    console.error('Transient media cleanup failed:', error);
+    console.error('Transient media cleanup failed:', error?.name || 'Error');
   }
 }
 
@@ -457,18 +509,6 @@ async function isBlockedBetween(userA, userB) {
   return Boolean(
     firstBlocked || secondBlocked
   );
-}
-
-async function getUserProfile(userId) {
-  if (!userId) {
-    return null;
-  }
-
-  return User.findOne({
-    userId,
-  })
-    .select('userId name age gender')
-    .lean();
 }
 
 // Random media is stored for retention, outside Friend Chat history.
@@ -1108,25 +1148,35 @@ const walletFriendRequestMessages = {
 
 function deliverWalletMatch(socket, match, enterChat) {
   const partner = match.members.find((member) => member.uid !== socket.userId);
+  const old = io.sockets.sockets.get(onlineUsers[socket.userId]);
+  if (old && old.connectionOrder < socket.connectionOrder && pairSessionIds[old.id] === match._id) {
+    interruptChat(old);
+  }
   socket.walletMatchId = match._id;
   const partnerSocket = [...io.sockets.sockets.values()].find((candidate) =>
+    candidate.connected && !candidate.isSearching &&
     candidate.userId === partner.uid && candidate.walletMatchId === match._id &&
     (!pairs[candidate.id] || pairs[candidate.id] === socket.id));
   const connected = Boolean(partnerSocket && (!pairs[socket.id] || pairs[socket.id] === partnerSocket.id));
   if (connected) {
+    finishInterruption(match._id, true);
     pairs[socket.id] = partnerSocket.id;
     pairs[partnerSocket.id] = socket.id;
     pairSessionIds[socket.id] = match._id;
     pairSessionIds[partnerSocket.id] = match._id;
     partnerSocket.emit('wallet:partner-restored', {
       matchId: match._id,
+      online: socket.isAppActive !== false,
       partner: match.members.find((member) => member.uid === socket.userId).profile,
     });
+  } else if (interruptedChats.has(match._id)) {
+    interruptedChats.get(match._id).members.set(socket.userId, socket.id);
+    socket.interruptedChatId = match._id;
   }
   if (enterChat) {
     socket.emit('matched', partner.profile, { kind: 'human', walletMatchId: match._id, waitingForPartner: !connected });
   }
-  return { connected, partner: partner.profile };
+  return { connected, online: connected && partnerSocket.isAppActive !== false, partner: partner.profile };
 }
 
 function waitForWalletMatchReadiness(socket) {
@@ -1213,12 +1263,6 @@ async function findEligiblePartner(
       );
 
     if (blocked) {
-      console.log(
-        'Blocked match skipped:',
-        currentUserData?.userId,
-        'X',
-        candidateUserId
-      );
 
       if (isQueuedSearchCurrent(candidate)) {
         queue.push(candidate);
@@ -1341,6 +1385,51 @@ io.on(
       return { ...result, wallet: await secureWallet.getWallet(socket.userId) };
     }));
 
+    socket.on('chat:resume', async (payload, reply) => {
+      if (typeof reply !== 'function') return;
+      const sessionId = payload?.sessionId;
+      const left = () => reply({ left: true });
+      if (!socket.userId || typeof sessionId !== 'string' || socket.isSearching) return left();
+      if (pairs[socket.id]) {
+        const peer = io.sockets.sockets.get(pairs[socket.id]);
+        if (!peer || pairSessionIds[socket.id] !== sessionId) return left();
+        return reply({ connected: true, online: peer.isAppActive !== false });
+      }
+      // A replacement socket can arrive before the old transport times out.
+      const old = io.sockets.sockets.get(onlineUsers[socket.userId]);
+      if (old && old.connectionOrder < socket.connectionOrder && pairSessionIds[old.id] === sessionId) {
+        interruptChat(old);
+      }
+      const chat = interruptedChats.get(sessionId);
+      if (!chat || chat.wallet || !chat.members.has(socket.userId)) return left();
+      const peerUid = [...chat.members.keys()].find(uid => uid !== socket.userId);
+      try {
+        if (!peerUid || await isBlockedBetween(socket.userId, peerUid)) {
+          finishInterruption(sessionId, false);
+          return left();
+        }
+      } catch { return reply({ error: 'unavailable' }); }
+      if (pairSessionIds[socket.id] === sessionId && pairs[socket.id]) {
+        const peer = io.sockets.sockets.get(pairs[socket.id]);
+        return reply({ connected: Boolean(peer), online: peer?.isAppActive !== false });
+      }
+      if (!socket.connected || socket.isSearching || interruptedChats.get(sessionId) !== chat ||
+          pairs[socket.id] || (socket.interruptedChatId && socket.interruptedChatId !== sessionId)) return left();
+      const current = io.sockets.sockets.get(chat.members.get(socket.userId));
+      if (current && current.connectionOrder > socket.connectionOrder) return left();
+      chat.members.set(socket.userId, socket.id);
+      socket.interruptedChatId = sessionId;
+      const peer = io.sockets.sockets.get(chat.members.get(peerUid));
+      if (!peer?.connected || peer.interruptedChatId !== sessionId) return reply({ connected: false });
+      if (peer.isSearching || pairs[peer.id]) return left();
+      finishInterruption(sessionId, true);
+      pairs[socket.id] = peer.id;
+      pairs[peer.id] = socket.id;
+      pairSessionIds[socket.id] = pairSessionIds[peer.id] = sessionId;
+      peer.emit('chat:restored', { sessionId, online: socket.isAppActive !== false });
+      reply({ connected: true, online: peer.isAppActive !== false });
+    });
+
     socket.on('wallet:match-entered', walletAction(async ({ matchId }) => {
       const attempt = {};
       socket.walletEntryAttempt = attempt;
@@ -1348,6 +1437,7 @@ io.on(
       const partner = match?.members.find((member) => member.uid !== socket.userId);
       if (!partner || await isBlockedBetween(socket.userId, partner.uid)) return { error: 'match_unavailable' };
       if (!socket.connected || socket.walletEntryAttempt !== attempt || socket.isSearching ||
+          (socket.interruptedChatId && socket.interruptedChatId !== matchId) ||
           (pairs[socket.id] && pairSessionIds[socket.id] !== matchId)) {
         return { error: 'match_unavailable' };
       }
@@ -1355,10 +1445,6 @@ io.on(
       return deliverWalletMatch(socket, match, false);
     }));
 
-    console.log(
-      'User Connected:',
-      socket.id
-    );
 
     // ==================================================
     // REGISTER USER
@@ -1407,18 +1493,7 @@ io.on(
               oldSocketId
             );
 
-            const oldPartner =
-              removeFromPair(
-                oldSocketId
-              );
-
-            if (oldPartner) {
-              io.to(
-                oldPartner
-              ).emit(
-                'disconnected'
-              );
-            }
+            if (currentSocket) interruptChat(currentSocket);
           }
 
           onlineUsers[
@@ -1455,10 +1530,6 @@ io.on(
             }
           );
 
-          console.log(
-            'User Registered:',
-            userId
-          );
 
           socket.emit(
             'user-registered',
@@ -1471,7 +1542,7 @@ io.on(
         } catch (error) {
           console.error(
             'User Registration Error:',
-            error
+            error?.name || 'Error'
           );
         }
       }
@@ -1525,7 +1596,7 @@ io.on(
         } catch (error) {
           console.error(
             'Push Token Registration Error:',
-            error
+            error?.name || 'Error'
           );
 
           socket.emit(
@@ -1612,11 +1683,6 @@ io.on(
           }
           userData = { ...userData, userId: socket.userId };
 
-          console.log(
-            'Searching:',
-            socket.id,
-            userData
-          );
 
           // React effects can emit this event more than once. One socket may
           // have only one in-flight search.
@@ -1724,9 +1790,12 @@ io.on(
           // IMPORTANT:
           // We no longer automatically
           // search again for the old partner.
-          removeFromPair(
-            socket.id
-          );
+          finishInterruption(socket.interruptedChatId, false);
+          const previousSession = pairSessionIds[socket.id];
+          const previousPeer = removeFromPair(socket.id);
+          if (previousPeer) io.to(previousPeer).emit('disconnected', { sessionId: previousSession });
+          socket.walletMatchId = undefined;
+          socket.walletMatchEntered = false;
 
           let partner = null;
 
@@ -1929,7 +1998,7 @@ io.on(
             ).emit(
               'matched',
               partner.userData,
-              { kind: 'human' }
+              { kind: 'human', randomSessionId }
             );
 
             io.to(
@@ -1937,14 +2006,9 @@ io.on(
             ).emit(
               'matched',
               userData,
-              { kind: 'human' }
+              { kind: 'human', randomSessionId }
             );
 
-            console.log(
-              'MATCHED:',
-              socket.id,
-              partner.socketId
-            );
 
             return;
           }
@@ -1967,7 +2031,7 @@ io.on(
 
           console.error(
             'Find Stranger Error:',
-            error
+            error?.name || 'Error'
           );
 
           socket.emit(
@@ -2223,7 +2287,7 @@ io.on(
               errorCode: getSafeMediaErrorCode(error),
             });
           } else {
-            console.error('Media upload request error:', error);
+            console.error('Media upload request error:', error?.name || 'Error');
           }
 
           respond({
@@ -2350,7 +2414,7 @@ io.on(
         } catch (error) {
           console.error(
             'Random media message error:',
-            error
+            error?.name || 'Error'
           );
           socket.emit(
             'media-message-error',
@@ -2527,17 +2591,11 @@ io.on(
             messageData
           );
 
-          console.log(
-            'Friend message:',
-            senderId,
-            '→',
-            receiverId
-          );
 
         } catch (error) {
           console.error(
             'Friend Message Error:',
-            error
+            error?.name || 'Error'
           );
 
           socket.emit(
@@ -2854,7 +2912,7 @@ io.on(
         } catch (error) {
           console.error(
             'Get Chat History Error:',
-            error
+            error?.name || 'Error'
           );
 
           socket.emit(
@@ -2960,7 +3018,7 @@ io.on(
         } catch (error) {
           console.error(
             'Friend Message Seen Error:',
-            error
+            error?.name || 'Error'
           );
         }
       }
@@ -3043,7 +3101,7 @@ io.on(
         } catch (error) {
           console.error(
             'Friend Typing Error:',
-            error
+            error?.name || 'Error'
           );
         }
       }
@@ -3076,10 +3134,17 @@ io.on(
     socket.on(
       'disconnect-partner',
       (payload) => {
+        const requestedSession = payload?.randomSessionId ?? payload?.walletMatchId;
+        const activeSession = pairSessionIds[socket.id] ?? socket.interruptedChatId ?? socket.walletMatchId;
+        if (requestedSession && activeSession && requestedSession !== activeSession) return;
+        const interrupted = interruptedChats.get(requestedSession ?? socket.interruptedChatId);
+        if (interrupted?.members.has(socket.userId)) {
+          finishInterruption(requestedSession ?? socket.interruptedChatId, false);
+        }
         socket.isSearching = false;
         socket.walletEntryAttempt = undefined;
         const closeWalletMatchId = payload?.walletMatchId ?? (socket.walletMatchEntered ? socket.walletMatchId : undefined);
-        if (secureWallet && typeof closeWalletMatchId === 'string') {
+        if (secureWallet && typeof closeWalletMatchId === 'string' && !interrupted?.entered) {
           void secureWallet.genderMatch.close(socket.userId, closeWalletMatchId).catch((error) => {
             console.error('Wallet match close failed:', error.name);
           });
@@ -3093,6 +3158,12 @@ io.on(
         // Remove both sides of pair.
         if (partnerId) {
           const sessionId = pairSessionIds[socket.id];
+          const partner = io.sockets.sockets.get(partnerId);
+          if (partner && partner.walletMatchId === sessionId) {
+            partner.walletEntryAttempt = undefined;
+            partner.walletMatchId = undefined;
+            partner.walletMatchEntered = false;
+          }
           delete pairs[
             partnerId
           ];
@@ -3112,7 +3183,7 @@ io.on(
           io.to(
             partnerId
           ).emit(
-            'disconnected'
+            'disconnected', { sessionId }
           );
         }
 
@@ -3357,17 +3428,11 @@ io.on(
 
           notifyNewFriendRequest(toUserId, fromUserId, request._id.toString(), sender);
 
-          console.log(
-            'Friend request sent:',
-            fromUserId,
-            '→',
-            toUserId
-          );
 
         } catch (error) {
           console.error(
             'Send Friend Request Error:',
-            error
+            error?.name || 'Error'
           );
 
           socket.emit(
@@ -3409,7 +3474,7 @@ io.on(
           conversations: conversations.filter((friend) => !revokedFriends.has(friend.userId)),
         });
       } catch (error) {
-        console.error('Friend conversation summary error:', error.message);
+        console.error('Friend conversation summary error:', error?.name || 'Error');
         respond({ success: false });
       } finally {
         setTimeout(() => summaryRequests.delete(userId), summaryPaceMs).unref();
@@ -3541,7 +3606,7 @@ io.on(
         } catch (error) {
           console.error(
             'Get Friend Data Error:',
-            error
+            error?.name || 'Error'
           );
 
           sendFriendData({
@@ -3759,17 +3824,11 @@ io.on(
             );
           }
 
-          console.log(
-            'Friendship created:',
-            request.fromUserId,
-            '↔',
-            request.toUserId
-          );
 
         } catch (error) {
           console.error(
             'Accept Friend Request Error:',
-            error
+            error?.name || 'Error'
           );
 
           socket.emit(
@@ -3902,7 +3961,7 @@ io.on(
         } catch (error) {
           console.error(
             'Reject Friend Request Error:',
-            error
+            error?.name || 'Error'
           );
 
           socket.emit(
@@ -4028,17 +4087,11 @@ io.on(
             );
           }
 
-          console.log(
-            'Friend removed:',
-            userId,
-            'X',
-            friendId
-          );
 
         } catch (error) {
           console.error(
             'Remove Friend Error:',
-            error
+            error?.name || 'Error'
           );
         }
       }
@@ -4202,7 +4255,7 @@ io.on(
             io.to(
               currentSocketId
             ).emit(
-              'disconnected'
+              'disconnected', { sessionId }
             );
           }
 
@@ -4228,17 +4281,11 @@ io.on(
             }
           );
 
-          console.log(
-            'User blocked:',
-            userId,
-            'X',
-            blockedUserId
-          );
 
         } catch (error) {
           console.error(
             'Block User Error:',
-            error
+            error?.name || 'Error'
           );
 
           socket.emit(
@@ -4302,17 +4349,11 @@ io.on(
             }
           );
 
-          console.log(
-            'User unblocked:',
-            userId,
-            '→',
-            blockedUserId
-          );
 
         } catch (error) {
           console.error(
             'Unblock User Error:',
-            error
+            error?.name || 'Error'
           );
 
           socket.emit(
@@ -4397,7 +4438,7 @@ io.on(
         } catch (error) {
           console.error(
             'Get Blocked Users Error:',
-            error
+            error?.name || 'Error'
           );
 
           socket.emit(
@@ -4517,19 +4558,11 @@ blockedUsers: []
             }
           );
 
-          console.log(
-            'User reported:',
-            reporterId,
-            '→',
-            reportedUserId,
-            '|',
-            reason
-          );
 
         } catch (error) {
           console.error(
             'Report User Error:',
-            error
+            error?.name || 'Error'
           );
 
           socket.emit(
@@ -4649,7 +4682,7 @@ blockedUsers: []
         } catch (error) {
           console.error(
             'Get Reported Users Error:',
-            error
+            error?.name || 'Error'
           );
 
           socket.emit(
@@ -4672,10 +4705,6 @@ blockedUsers: []
       () => {
         socket.isSearching = false;
 
-        console.log(
-          'Disconnected:',
-          socket.id
-        );
 
         let disconnectedUserId =
           socket.userId;
@@ -4724,35 +4753,8 @@ blockedUsers: []
           socket.id
         );
 
-        // Tell active partner
-        // that this user left.
-        const partnerId =
-          pairs[socket.id];
+        if (pairs[socket.id]) interruptChat(socket);
 
-        if (partnerId) {
-          const sessionId = pairSessionIds[socket.id];
-          delete pairs[
-            partnerId
-          ];
-
-          delete pairs[
-            socket.id
-          ];
-          delete pairSessionIds[partnerId];
-          delete pairSessionIds[socket.id];
-          if (sessionId && sessionId !== socket.walletMatchId) void expireRandomSessionMedia(sessionId);
-
-          io.to(
-            partnerId
-          ).emit(
-            'disconnected'
-          );
-        }
-
-        console.log(
-          'User is offline:',
-          socket.userId
-        );
       }
     );
   }
@@ -4861,7 +4863,8 @@ mongoose
     async (error) => {
       console.error(
         'MongoDB Connection Error:',
-        error
+        error?.message === 'Hosted paid enforcement was activated. Use hosted paused mode for rollback.'
+          ? error.message : error?.name || 'Error'
       );
       process.exitCode = 1;
       await mongoose.disconnect?.();

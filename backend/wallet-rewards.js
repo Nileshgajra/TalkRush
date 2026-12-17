@@ -120,7 +120,7 @@ function createWalletRewards({ db, transaction, changeBalance, WalletError,
       await rewards.insertOne({
         _id: id, attemptId, uid, unit, placement: attempt.placement, gateId: attempt.gateId,
         rewardedAt: new Date(rewardedAt), receivedAt: new Date(now()), retryAt: new Date(now()),
-        status: 'pending', amount: 1,
+        status: 'pending', amount: attempt.placement === 'skip' ? 0 : 1,
       }, writeMajority);
     } catch (error) {
       if (error.code !== 11000) throw error;
@@ -132,20 +132,30 @@ function createWalletRewards({ db, transaction, changeBalance, WalletError,
 
   async function credit(id, diagnostic = {}) {
     if (demoOnly) throw new RewardCallbackError('reward_verification_disabled', 403);
-    const uid = await transaction(async (session) => {
+    const completed = await transaction(async (session) => {
+      // Keep the existing terminal status for gate lookups and old attempts.
+      // The signed AdMob amount is still 1. Only Home pays a wallet coin.
       const entry = await rewards.findOneAndUpdate(
         { _id: id, status: 'pending' },
-        { $set: { status: 'credited', creditedAt: new Date(now()) } },
+        [{ $set: {
+          status: 'credited', creditedAt: new Date(now()),
+          amount: { $cond: [{ $eq: ['$placement', 'skip'] }, 0, '$amount'] },
+        } }],
         { session }
       );
       if (!entry) return;
-      await changeBalance(entry.uid, {
-        operationId: `admob:${id}`, kind: 'admob_reward_verified', delta: 1,
-      }, session);
-      return entry.uid;
+      if (entry.placement === 'home') {
+        await changeBalance(entry.uid, {
+          operationId: `admob:${id}`, kind: 'admob_reward_verified', delta: 1,
+        }, session);
+      } else if (entry.placement !== 'skip' || !gatePattern.test(entry.gateId ?? '')) {
+        throw new WalletError('invalid_reward_placement', 400);
+      }
+      return entry;
     });
-    if (uid) onCredited(uid);
-    diagnostic.credited = Boolean(uid);
+    if (completed) onCredited(completed.uid);
+    diagnostic.credited = completed?.placement === 'home';
+    diagnostic.skipVerified = completed?.placement === 'skip';
   }
 
   async function drain() {
@@ -225,7 +235,8 @@ function mountAdMobCallback(app, rewards, verify = createAdMobVerifier(),
         diagnostic.stage = 'wallet';
         try {
           await rewards.credit(transactionId, diagnostic);
-          report(diagnostic.credited ? 'credited' : 'already_processed', 200);
+          report(diagnostic.skipVerified ? 'skip_verified' :
+            diagnostic.credited ? 'credited' : 'already_processed', 200);
         } catch {
           report('inbox_saved_credit_error', 200);
         }
